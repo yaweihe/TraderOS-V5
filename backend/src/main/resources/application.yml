@@ -1,0 +1,15 @@
+server:
+  port: 8080
+spring:
+  datasource:
+    url: ${DB_URL:jdbc:mysql://localhost:3306/traderos?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai}
+    username: ${DB_USER:traderos}
+    password: ${DB_PASSWORD:YOUR_PASSWORD_HERE}
+  flyway:
+    locations: classpath:db/migration
+traderos:
+  quant-base-url: ${QUANT_BASE_URL:http://localhost:8000}
+  jwt:
+    secret: ${JWT_SECRET:YOUR_TOKEN_HERE_CHANGE_TO_AT_LEAST_32_CHARACTERS}
+    expiry-seconds: 3600
+

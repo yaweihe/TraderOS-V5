@@ -1,0 +1,73 @@
+# TraderOS V5.0
+
+AI 个人职业交易操作系统。Phase 1 提供登录、A 股主数据、自选列表、Dashboard，以及带数据来源、自动降级和质量评分的统一行情接口。
+
+> 当前行情全部来自确定性 fixture，仅用于开发验收。系统输出不构成投资建议。
+
+## 目录
+
+```text
+backend/        Java 21 + Spring Boot 3 业务后端
+quant-service/  Python + FastAPI 数据中台
+frontend/       Vue 3 + TypeScript + Vite Web 终端
+docs/           架构与接口设计
+```
+
+## 快速启动
+
+1. 复制 `.env.example` 为 `.env`，替换所有 `YOUR_*_HERE` 占位符。JWT 密钥至少 32 个字符。
+2. 启动全栈：
+
+```bash
+docker compose up --build
+```
+
+3. 打开 `http://localhost:5173`。
+
+开发种子账户为 `admin`，密码为 `password`。该账户只用于本地 fixture 环境，接入任何共享环境前必须删除或更换。
+
+## 本地开发
+
+量化服务：
+
+```bash
+cd quant-service
+python3 -m uvicorn app.main:app --reload
+python3 -m unittest discover -s tests -v
+```
+
+前端：
+
+```bash
+cd frontend
+npm install
+npm run dev
+npm run build
+```
+
+Java 后端需要 JDK 21 与 Maven 3.9：
+
+```bash
+cd backend
+mvn test
+mvn spring-boot:run
+```
+
+## Phase 1 API
+
+- `POST /api/v1/auth/login`
+- `GET /api/v1/stocks?keyword=`
+- `GET|POST|DELETE /api/v1/watchlist`
+- `GET /api/v1/market-data/{symbol}/quote`
+- `GET /api/v1/market-data/{symbol}/klines?period=1d&limit=60`
+- `GET /internal/v1/market-data/{symbol}/quote`（量化服务内部接口）
+- `GET /internal/v1/market-data/{symbol}/klines`（量化服务内部接口）
+
+Fixture 主数据源会为 `000002` 模拟失败，以验证自动降级到第二数据源。响应中的 `evidence` 和 `quality` 会记录降级及质量信息。
+
+## 安全说明
+
+- 不要提交 `.env`、真实行情密钥、Token、Cookie、交易截图或个人交易数据。
+- Java 后端是唯一面向浏览器的业务 API；量化服务的 `/internal` 接口在生产环境不得直接暴露公网。
+- Phase 1 的内存缓存将在后续替换为 Redis 适配器；其接口和质量证据模型保持不变。
+

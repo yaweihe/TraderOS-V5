@@ -1,0 +1,65 @@
+services:
+  mysql:
+    image: mysql:8.4
+    environment:
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-traderos}
+      MYSQL_USER: ${MYSQL_USER:-traderos}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:-YOUR_PASSWORD_HERE}
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-YOUR_PASSWORD_HERE}
+      TZ: Asia/Shanghai
+    ports: ["${MYSQL_PORT:-3306}:3306"]
+    volumes: ["mysql-data:/var/lib/mysql"]
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-p${MYSQL_ROOT_PASSWORD:-YOUR_PASSWORD_HERE}"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  redis:
+    image: redis:7.4-alpine
+    ports: ["6379:6379"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  minio:
+    image: minio/minio:RELEASE.2025-07-23T15-54-02Z
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-traderos}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-YOUR_PASSWORD_HERE}
+    ports: ["9000:9000", "9001:9001"]
+    volumes: ["minio-data:/data"]
+
+  quant-service:
+    build: ./quant-service
+    ports: ["8000:8000"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  backend:
+    build: ./backend
+    environment:
+      DB_URL: jdbc:mysql://mysql:3306/${MYSQL_DATABASE:-traderos}?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai
+      DB_USER: ${MYSQL_USER:-traderos}
+      DB_PASSWORD: ${MYSQL_PASSWORD:-YOUR_PASSWORD_HERE}
+      JWT_SECRET: ${JWT_SECRET:-YOUR_TOKEN_HERE_CHANGE_TO_AT_LEAST_32_CHARACTERS}
+      QUANT_BASE_URL: http://quant-service:8000
+    ports: ["8080:8080"]
+    depends_on:
+      mysql: { condition: service_healthy }
+      quant-service: { condition: service_healthy }
+
+  frontend:
+    build: ./frontend
+    ports: ["5173:80"]
+    depends_on: [backend]
+
+volumes:
+  mysql-data:
+  minio-data:

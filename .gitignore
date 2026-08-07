@@ -1,0 +1,13 @@
+.env
+.idea/
+.vscode/
+node_modules/
+dist/
+target/
+__pycache__/
+.pytest_cache/
+*.pyc
+*.tsbuildinfo
+vite.config.js
+vite.config.d.ts
+data/
