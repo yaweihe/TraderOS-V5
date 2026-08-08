@@ -25,20 +25,25 @@ import java.time.DayOfWeek;
 import java.time.YearMonth;
 import java.time.temporal.TemporalAdjusters;
 import java.util.HexFormat;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
+import java.util.Set;
 
 /** 汇总脱敏交易事实，生成并保存日、周、月三个独立周期的可追溯复盘。 */
 @RestController
 @RequestMapping("/api/v1/reviews")
 public class DailyReviewController {
     private final RestClient quant;
+    private final RestClient tdx;
     private final JdbcClient jdbc;
     private final ObjectMapper mapper;
 
     public DailyReviewController(RestClient.Builder builder, JdbcClient jdbc, ObjectMapper mapper,
-                                 @Value("${traderos.quant-base-url}") String baseUrl) {
-        this.quant = builder.baseUrl(baseUrl).build();
+                                 @Value("${traderos.quant-base-url}") String baseUrl,
+                                 @Value("${traderos.tdx-base-url}") String tdxBaseUrl) {
+        this.quant = builder.clone().baseUrl(baseUrl).build();
+        this.tdx = builder.clone().baseUrl(tdxBaseUrl).build();
         this.jdbc = jdbc;
         this.mapper = mapper;
     }
@@ -123,9 +128,45 @@ public class DailyReviewController {
                 .put("plannedTradeCount", planned).put("holdingCount", holdings.holdingCount())
                 .put("holdingMarketValue", holdings.holdingMarketValue())
                 .put("holdingProfitLoss", holdings.holdingProfitLoss());
-        result.set("trades", tradeDetails(userId, start, end));
+        ArrayNode currentTrades = tradeDetails(userId, start, end);
+        result.set("trades", currentTrades);
         result.set("priorTrades", priorTradeDetails(userId, start, end));
+        result.set("marketBars", tdxMinuteBars(currentTrades));
         return result;
+    }
+
+    /** 按证券和成交日期去重拉取 TDX 分时；日期不一致或上游失败时不提供行情，防止错日评分。 */
+    private ObjectNode tdxMinuteBars(ArrayNode trades) {
+        ObjectNode barsBySymbol = mapper.createObjectNode();
+        Set<String> requested = new HashSet<>();
+        for (JsonNode trade : trades) {
+            String symbol = trade.path("symbol").asText();
+            LocalDate date = LocalDateTime.parse(trade.path("tradedAt").asText()).toLocalDate();
+            String compactDate = date.toString().replace("-", "");
+            if (!requested.add(symbol + ":" + compactDate)) continue;
+            try {
+                JsonNode response = tdx.get().uri(uri -> uri.path("/api/minute")
+                                .queryParam("code", symbol).queryParam("date", compactDate).build())
+                        .retrieve().body(JsonNode.class);
+                JsonNode data = response == null ? mapper.createObjectNode() : response.path("data");
+                String actualDate = data.path("date").asText().replace("-", "");
+                JsonNode points = data.path("List");
+                if (response == null || response.path("code").asInt(-1) != 0
+                        || !compactDate.equals(actualDate) || !points.isArray()) continue;
+                ArrayNode target = barsBySymbol.withArray(symbol);
+                for (JsonNode point : points) {
+                    String time = point.path("Time").asText();
+                    if (!time.matches("\\d{2}:\\d{2}(:\\d{2})?")) continue;
+                    BigDecimal price = point.path("Price").decimalValue().divide(new BigDecimal("1000"));
+                    String timestamp = date + "T" + (time.length() == 5 ? time + ":00" : time);
+                    target.add(mapper.createObjectNode().put("timestamp", timestamp)
+                            .put("high", price).put("low", price).put("close", price));
+                }
+            } catch (RuntimeException ignored) {
+                // TDX 是可选增强数据源；失败时由复盘引擎明确标记行情不足。
+            }
+        }
+        return barsBySymbol;
     }
 
     /** 仅传递复盘计算必需的结构化成交字段，不包含用户身份、备注和截图信息。 */

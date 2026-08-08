@@ -75,7 +75,7 @@ class DailyReviewEngine:
             summary = (
                 f"{period_name} {facts.tradeCount} 笔成交，完成 {len(pairs)} 组区间配对，"
                 f"T 操作净盈亏 {metrics['tNetProfit']} 元，跨日交易净盈亏 {metrics['crossDayNetProfit']} 元，"
-                f"今日操作评分 {score['total']} 分。"
+                f"{period_name}操作评分 {score['total']} 分。"
             )
         return {
             "status": "COMPLETED",

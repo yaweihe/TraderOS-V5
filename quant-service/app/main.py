@@ -86,6 +86,8 @@ async def recognize_trade_screenshots(files: list[UploadFile] = File(...)) -> di
 async def create_review(request: DailyReviewFacts) -> dict:
     """补充可用的分钟行情后，根据脱敏结构化事实生成可追溯复盘。"""
     for symbol in {trade.symbol for trade in request.trades}:
+        if request.marketBars.get(symbol):
+            continue
         try:
             envelope = await service.klines(symbol, Period.MIN_5, 120)
             request.marketBars[symbol] = [ReviewBar.model_validate(row.model_dump()) for row in envelope.data]

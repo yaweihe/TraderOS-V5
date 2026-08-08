@@ -297,6 +297,10 @@ function pairTimeline(pair: any) {
     : `${pair.buyTime} 买入 → ${pair.sellTime} 卖出`
 }
 
+function reviewScoreTitle() {
+  return reviewPeriod.value === 'weekly' ? '本周操作评分' : reviewPeriod.value === 'monthly' ? '本月操作评分' : '今日操作评分'
+}
+
 onMounted(async () => {
   await loadWatchlist()
   await Promise.all([searchPlanStocks(''), searchRecordStocks('')])
@@ -441,7 +445,7 @@ onMounted(async () => {
           <section class="metric-grid">
             <article><label>成交笔数</label><strong>{{ dailyReview.inputFacts.tradeCount }}</strong><small>计划 {{ dailyReview.inputFacts.plannedTradeCount }} 笔</small></article>
             <article><label>T 操作净盈亏</label><strong>{{ dailyReview.result.metrics.tNetProfit ?? '0.00' }}</strong><small>成功率 {{ dailyReview.result.metrics.tSuccessRate ?? '0.0000' }}</small></article>
-            <article><label>今日操作评分</label><strong>{{ dailyReview.result.operationScore?.total ?? '—' }}</strong><small>{{ dailyReview.result.operationScore?.grade ?? '暂无评分' }}</small></article>
+            <article><label>{{ reviewScoreTitle() }}</label><strong>{{ dailyReview.result.operationScore?.total ?? '—' }}</strong><small>{{ dailyReview.result.operationScore?.grade ?? '暂无评分' }}</small></article>
           </section>
           <section class="history-card"><h3>复盘摘要</h3><p>{{ dailyReview.result.summary }}</p></section>
           <section class="history-card"><div class="review-section-title"><h3>区间内成交配对</h3><el-button v-if="dailyReview.result.tradePairs?.length > 10" text @click="tradePairsExpanded = !tradePairsExpanded">{{ tradePairsExpanded ? '收起' : `展开全部（${dailyReview.result.tradePairs.length}）` }}⌄</el-button></div><p v-if="!dailyReview.result.tradePairs?.length" class="empty">没有可配对的区间买卖</p><div v-for="(pair, index) in visiblePairs(dailyReview.result.tradePairs, tradePairsExpanded, 10)" :key="`${pair.symbol}-${index}`" class="history-row"><span>{{ pair.name }} · {{ reviewLabel(pair.type) }}<small>{{ pairTimeline(pair) }}</small></span><b>{{ pair.quantity }} 股 · 净盈亏 {{ pair.netProfit }}</b><time>{{ reviewLabel(pair.result) }} · 费用 {{ pair.allocatedFee }}</time></div></section>
