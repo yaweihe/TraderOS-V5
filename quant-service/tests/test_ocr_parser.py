@@ -170,6 +170,19 @@ class HoldingScreenshotParserTest(unittest.TestCase):
         self.assertEqual("380138.32", result["fields"]["totalAssets"])
         self.assertIn("逐笔成交时间和手续费", result["warnings"][0])
 
+    def test_complete_holding_table_with_moderate_confidence_can_be_saved(self):
+        page = [
+            line("证券代码", x=40, y=100), line("证券名称", x=140, y=100),
+            line("持仓数量", x=260, y=100), line("参考成本价", x=540, y=100),
+            line("当前价", x=640, y=100), line("最新市值", x=940, y=100),
+            line("002281", x=40, y=140), line("光迅科技", x=140, y=140),
+            line("200", x=260, y=140), line("193.067", x=540, y=140),
+            line("193.040", confidence=0.69, x=640, y=140), line("38608.00", x=940, y=140),
+        ]
+        result = HoldingScreenshotParser().parse([page])
+        self.assertTrue(result["autoSaveEligible"])
+        self.assertIn("识别置信度较低", result["warnings"][1])
+
 
 if __name__ == "__main__":
     unittest.main()

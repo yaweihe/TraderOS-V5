@@ -248,7 +248,7 @@ async function importHoldingSnapshot() {
     if (holdingImportResult.value.status === 'DUPLICATE') ElMessage.info('这张持仓截图已经导入过')
     else ElMessage.success(`持仓快照已保存，共识别 ${holdingImportResult.value.positionCount} 项持仓`)
   } catch (error: any) {
-    if (error.response?.status === 422) ElMessage.warning('未能完整识别持仓表格，请确认截图包含表头和完整持仓行')
+    if (error.response?.status === 422) ElMessage.warning('持仓表格字段缺失或识别置信度过低，请确认截图清晰且包含完整表头和持仓行')
     else ElMessage.error('持仓截图识别失败，请稍后重试')
   } finally { holdingImporting.value = false }
 }

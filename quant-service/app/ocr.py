@@ -380,16 +380,18 @@ class HoldingScreenshotParser:
                     confidences.extend(row[1])
         complete = bool(items) and all(all(item.get(field) is not None for field in self.REQUIRED) for item in items)
         confidence = round(min(confidences), 4) if confidences else 0.0
+        warnings = (["未识别到账户总资产，仓位比例将使用持仓市值和仓位占比估算"]
+                    if total_assets is None else [])
+        if complete and confidence < 0.80:
+            warnings.append("部分持仓字段识别置信度较低，请在持仓历史中核对")
         return {
             "documentType": "HOLDING_SNAPSHOT",
             "status": "READY" if complete else "NEEDS_CONFIRMATION",
-            "autoSaveEligible": complete and confidence >= 0.80,
+            "autoSaveEligible": complete and confidence >= 0.65,
             "confidence": confidence,
             "fields": {"capturedAt": None, "totalAssets": total_assets, "positions": items},
             "fieldConfidence": {},
-            "warnings": (["未识别到账户总资产，仓位比例将使用持仓市值和仓位占比估算"]
-                         if total_assets is None else [])
-                        + ["持仓截图不包含逐笔成交时间和手续费，请手工补充或上传成交明细"],
+            "warnings": warnings + ["持仓截图不包含逐笔成交时间和手续费，请手工补充或上传成交明细"],
         }
 
     def _headers(self, lines: Sequence[OcrLine]) -> Dict[str, OcrLine]:
