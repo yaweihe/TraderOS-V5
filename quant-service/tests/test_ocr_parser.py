@@ -50,6 +50,26 @@ class TradeScreenshotParserTest(unittest.TestCase):
         self.assertIsNone(result["fields"]["symbol"])
         self.assertEqual("光迅科技", result["fields"]["name"])
 
+    def test_multiple_trade_blocks_are_all_parsed(self):
+        trade = [line("中钨高新", x=400, y=20), line("交易记录", x=20, y=100)]
+        actions = [("买入", "15:00:00", "67.010", "100", "5.07"),
+                   ("卖出", "10:15:40", "65.330", "-300", "15.00"),
+                   ("买入", "09:40:26", "64.520", "100", "5.06"),
+                   ("买入", "09:32:26", "64.150", "100", "5.06")]
+        for index, (side, time, price, quantity, fee) in enumerate(actions):
+            y = 140 + index * 120
+            trade.extend([
+                line(side, x=20, y=y), line(f"2026-08-07 {time}", x=100, y=y),
+                line("价格", x=20, y=y + 40), line(price, x=220, y=y + 40),
+                line("金额", x=400, y=y + 40), line("1000.00", x=600, y=y + 40),
+                line("数量", x=20, y=y + 75), line(quantity, x=220, y=y + 75),
+                line("费用" if side == "买入" else "税费", x=400, y=y + 75), line(fee, x=600, y=y + 75),
+            ])
+        result = TradeScreenshotParser().parse([trade])
+        self.assertEqual(4, len(result["trades"]))
+        self.assertEqual(["BUY", "SELL", "BUY", "BUY"], [item["side"] for item in result["trades"]])
+        self.assertEqual("300", result["trades"][1]["quantity"])
+
 
 class HoldingScreenshotParserTest(unittest.TestCase):
     def test_multiple_holding_rows_are_parsed_without_creating_trades(self):

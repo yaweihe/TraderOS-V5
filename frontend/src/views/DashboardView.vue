@@ -116,7 +116,8 @@ async function importScreenshots() {
     if (importResult.value.status === 'AUTO_SAVED') {
       screenshotFiles.value = []
       await loadTrades()
-      ElMessage.success('截图识别成功，成交已自动保存')
+      const count = importResult.value.tradeRecordIds?.length || 1
+      ElMessage.success(`截图识别成功，已自动保存 ${count} 笔成交`)
     } else if (importResult.value.status === 'DUPLICATE') {
       screenshotFiles.value = []
       await loadTrades()

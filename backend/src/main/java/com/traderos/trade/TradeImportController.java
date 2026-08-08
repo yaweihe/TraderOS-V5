@@ -32,7 +32,7 @@ import java.util.*;
 @RestController
 @RequestMapping("/api/v1/trade-records/imports")
 public class TradeImportController {
-    private static final int OCR_PARSER_VERSION = 2;
+    private static final int OCR_PARSER_VERSION = 3;
     private static final Set<String> ALLOWED_TYPES = Set.of("image/png", "image/jpeg");
     private final RestClient quant;
     private final JdbcClient jdbc;
@@ -54,27 +54,38 @@ public class TradeImportController {
         String batchHash = batchHash(files);
         Optional<ExistingImport> existing = findExistingImport(user.id(), batchHash);
         if (existing.filter(row -> row.parserVersion() >= OCR_PARSER_VERSION).isPresent())
-            return ApiResponse.ok(existing.get().asDuplicate());
+            return ApiResponse.ok(existing.get().asDuplicate(recordIds(existing.get().id())));
         JsonNode recognized = recognize(files);
         JsonNode fields = recognized.path("fields");
+        List<JsonNode> trades = recognized.path("trades").isArray()
+                ? mapper.convertValue(recognized.path("trades"), new com.fasterxml.jackson.core.type.TypeReference<>() {})
+                : List.of(fields);
         Optional<Long> stockId = resolveStock(fields);
-        stockId.ifPresent(id -> normalizeStock(fields, id));
+        stockId.ifPresent(id -> {
+            normalizeStock(fields, id);
+            trades.forEach(trade -> normalizeStock(trade, id));
+        });
         boolean eligible = recognized.path("autoSaveEligible").asBoolean() && stockId.isPresent();
         String status = eligible ? "AUTO_SAVED" : "NEEDS_CONFIRMATION";
         long importId = existing.map(ExistingImport::id)
                 .orElseGet(() -> insertImport(user.id(), status, recognized, files, batchHash));
         if (existing.isPresent()) updateImport(importId, status, recognized);
-        Long recordId = existing.map(ExistingImport::tradeRecordId).orElse(null);
+        List<Long> recordIds = existing.map(row -> recordIds(row.id())).orElseGet(ArrayList::new);
         if (eligible) {
-            if (recordId == null) {
-                recordId = insertRecord(user.id(), stockId.get(), fields, "截图 OCR 自动导入");
-                linkRecord(importId, recordId);
-            } else {
-                updateRecord(recordId, user.id(), stockId.get(), fields);
+            for (int index = 0; index < trades.size(); index++) {
+                JsonNode trade = trades.get(index);
+                if (index < recordIds.size()) {
+                    updateRecord(recordIds.get(index), user.id(), stockId.get(), trade);
+                } else {
+                    long newRecordId = insertRecord(user.id(), stockId.get(), trade, "截图 OCR 自动导入");
+                    linkRecord(importId, newRecordId, index);
+                    recordIds.add(newRecordId);
+                }
             }
         }
         return ApiResponse.ok(new ImportResult(importId, status, recognized.path("confidence").decimalValue(),
-                fields, recognized.path("fieldConfidence"), recognized.path("warnings"), recordId));
+                fields, recognized.path("fieldConfidence"), recognized.path("warnings"),
+                recordIds.isEmpty() ? null : recordIds.get(0), recordIds));
     }
 
     /** 用户修订草稿字段后确认入账；已入账导入不能重复确认。 */
@@ -92,6 +103,7 @@ public class TradeImportController {
                 .orElseThrow(() -> new ResponseStatusException(HttpStatus.UNPROCESSABLE_ENTITY, "stock not found"));
         JsonNode fields = mapper.valueToTree(request);
         long recordId = insertRecord(user.id(), stockId, fields, "截图 OCR 人工确认");
+        linkRecord(importId, recordId, 0);
         jdbc.sql("update trade_imports set status='CONFIRMED',trade_record_id=:recordId,fields_json=:fields,confirmed_at=current_timestamp " +
                         "where id=:id and user_id=:userId")
                 .param("recordId", recordId).param("fields", fields.toString()).param("id", importId)
@@ -189,9 +201,18 @@ public class TradeImportController {
                 .param("id", recordId).param("userId", userId).update();
     }
 
-    private void linkRecord(long importId, long recordId) {
+    private void linkRecord(long importId, long recordId, int ordinal) {
+        jdbc.sql("insert into trade_import_records(import_id,trade_record_id,ordinal_index) values (:importId,:recordId,:ordinal)")
+                .param("importId", importId).param("recordId", recordId).param("ordinal", ordinal).update();
+        if (ordinal != 0) return;
         jdbc.sql("update trade_imports set trade_record_id=:recordId,confirmed_at=current_timestamp where id=:id")
                 .param("recordId", recordId).param("id", importId).update();
+    }
+
+    /** 返回某次截图导入关联的全部成交，顺序与截图从上到下保持一致。 */
+    private List<Long> recordIds(long importId) {
+        return new ArrayList<>(jdbc.sql("select trade_record_id from trade_import_records where import_id=:id order by ordinal_index")
+                .param("id", importId).query(Long.class).list());
     }
 
     private Optional<Long> resolveStock(JsonNode fields) {
@@ -251,11 +272,13 @@ public class TradeImportController {
     private static String extension(String contentType) { return "image/png".equals(contentType) ? ".png" : ".jpg"; }
 
     public record ImportResult(long importId, String status, BigDecimal confidence, JsonNode fields,
-                               JsonNode fieldConfidence, JsonNode warnings, Long tradeRecordId) {}
+                               JsonNode fieldConfidence, JsonNode warnings, Long tradeRecordId,
+                               List<Long> tradeRecordIds) {}
     private record ExistingImport(long id, int parserVersion, BigDecimal confidence, JsonNode fields,
                                   JsonNode fieldConfidence, JsonNode warnings, Long tradeRecordId) {
-        ImportResult asDuplicate() {
-            return new ImportResult(id, "DUPLICATE", confidence, fields, fieldConfidence, warnings, tradeRecordId);
+        ImportResult asDuplicate(List<Long> recordIds) {
+            return new ImportResult(id, "DUPLICATE", confidence, fields, fieldConfidence, warnings,
+                    tradeRecordId, recordIds);
         }
     }
     private record StockIdentity(String symbol, String name) {}

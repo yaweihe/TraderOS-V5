@@ -35,37 +35,37 @@ class TradeScreenshotParser:
         trade_lines = [line for page, page_type in zip(pages, page_types) if page_type == "TRADE_DETAIL" for line in page]
         symbol = self._symbol(lines)
         name = self._name(lines)
-        action_line = self._action_line(trade_lines)
-        side = self._side(action_line.text if action_line else "")
-        traded_at = self._datetime(trade_lines)
-        price = self._value_after_label(trade_lines, "价格")
-        amount = self._value_after_label(trade_lines, "金额")
-        quantity = self._value_after_label(trade_lines, "数量", integer=True)
-        fee = self._value_after_label(trade_lines, "费用")
-
-        field_confidence = {
-            "symbol": self._confidence_for(lines, symbol),
-            "name": self._confidence_for(lines, name),
-            "side": action_line.confidence if action_line else 0.0,
-            "tradedAt": traded_at[1],
-            "price": price[1],
-            "amount": amount[1],
-            "quantity": quantity[1],
-            "fee": fee[1],
-        }
-        parsed = {
-            "symbol": symbol,
-            "name": name,
-            "side": side,
-            "tradedAt": traded_at[0],
-            "price": price[0],
-            "amount": amount[0],
-            "quantity": quantity[0],
-            "fee": fee[0] or "0",
-        }
-        required_confidences = [field_confidence[field] for field in self.REQUIRED_FIELDS]
-        complete = all(parsed.get(field) is not None for field in self.REQUIRED_FIELDS) and bool(symbol or name)
-        overall = round(min(required_confidences + [max(field_confidence["symbol"], field_confidence["name"])]), 4)
+        trades = []
+        trade_confidences = []
+        actions = self._action_lines(trade_lines)
+        for index, action_line in enumerate(actions):
+            end_y = actions[index + 1].y if index + 1 < len(actions) else float("inf")
+            block = [line for line in trade_lines if line.y >= action_line.y - 20 and line.y < end_y - 10]
+            traded_at = self._datetime(block)
+            price = self._value_after_label(block, "价格")
+            amount = self._value_after_label(block, "金额")
+            quantity = self._value_after_label(block, "数量", integer=True, absolute=True)
+            fee = self._value_after_label(block, "费用")
+            if fee[0] is None:
+                fee = self._value_after_label(block, "税费")
+            confidence = {
+                "symbol": self._confidence_for(lines, symbol), "name": self._confidence_for(lines, name),
+                "side": action_line.confidence, "tradedAt": traded_at[1], "price": price[1],
+                "amount": amount[1], "quantity": quantity[1], "fee": fee[1],
+            }
+            trades.append({
+                "symbol": symbol, "name": name, "side": self._side(action_line.text),
+                "tradedAt": traded_at[0], "price": price[0], "amount": amount[0],
+                "quantity": quantity[0], "fee": fee[0] or "0", "fieldConfidence": confidence,
+            })
+            trade_confidences.extend(confidence[field] for field in self.REQUIRED_FIELDS)
+        parsed = trades[0] if trades else {"symbol": symbol, "name": name}
+        field_confidence = parsed.pop("fieldConfidence", {}) if trades else {}
+        for trade in trades[1:]:
+            trade.pop("fieldConfidence", None)
+        complete = bool(trades) and all(all(trade.get(field) is not None for field in self.REQUIRED_FIELDS) for trade in trades) and bool(symbol or name)
+        identity_confidence = max(self._confidence_for(lines, symbol), self._confidence_for(lines, name))
+        overall = round(min(trade_confidences + [identity_confidence]), 4) if trade_confidences else 0.0
         auto_save = complete and overall >= 0.85 and "TRADE_DETAIL" in page_types
         return {
             "documentType": "TRADE_DETAIL",
@@ -74,6 +74,7 @@ class TradeScreenshotParser:
             "confidence": overall,
             "pageTypes": page_types,
             "fields": parsed,
+            "trades": trades,
             "fieldConfidence": field_confidence,
             "warnings": self._warnings(parsed, page_types),
         }
@@ -104,18 +105,23 @@ class TradeScreenshotParser:
         for line in sorted(lines, key=lambda item: item.y):
             text = line.text.strip()
             if 2 <= len(text) <= 12 and re.fullmatch(r"[\u4e00-\u9fffA-Za-z]+", text) and not any(word in text for word in ignored):
-                if any(marker in text for marker in ("科技", "银行", "股份", "证券", "药业", "能源")):
+                if any(marker in text for marker in ("科技", "银行", "股份", "证券", "药业", "能源", "高新")):
                     return text
         return None
 
     @staticmethod
     def _action_line(lines: Sequence[OcrLine]) -> Optional[OcrLine]:
+        actions = TradeScreenshotParser._action_lines(lines)
+        return actions[0] if actions else None
+
+    @staticmethod
+    def _action_lines(lines: Sequence[OcrLine]) -> List[OcrLine]:
         actions = ("建仓", "加仓", "买入", "清仓", "减仓", "卖出")
         # 交易动作必须是详情区中的独立字段，不采纳 K 线图上的历史买卖标记。
         record_headers = [line.y for line in lines if "交易记录" in line.text]
         detail_top = min(record_headers) if record_headers else 0
-        return next((line for line in sorted(lines, key=lambda item: (item.y, item.x)) if line.y >= detail_top
-                     if any(line.text.strip().startswith(word) for word in actions)), None)
+        return [line for line in sorted(lines, key=lambda item: (item.y, item.x)) if line.y >= detail_top
+                if any(line.text.strip().startswith(word) for word in actions)]
 
     @staticmethod
     def _side(action: str) -> Optional[str]:
@@ -136,7 +142,8 @@ class TradeScreenshotParser:
         return None, 0.0
 
     @staticmethod
-    def _value_after_label(lines: Sequence[OcrLine], label: str, integer: bool = False) -> Tuple[Optional[str], float]:
+    def _value_after_label(lines: Sequence[OcrLine], label: str, integer: bool = False,
+                           absolute: bool = False) -> Tuple[Optional[str], float]:
         ordered = sorted(lines, key=lambda item: (item.y, item.x))
         for line in ordered:
             if label not in line.text:
@@ -147,11 +154,13 @@ class TradeScreenshotParser:
                 key=lambda item: (item.x - line.x, abs(item.y - line.y)),
             )
             for candidate in candidates:
-                match = re.search(r"\d+(?:\.\d+)?", candidate.text.replace(",", ""))
+                match = re.search(r"-?\d+(?:\.\d+)?", candidate.text.replace(",", ""))
                 if not match:
                     continue
                 try:
                     value = Decimal(match.group())
+                    if absolute:
+                        value = abs(value)
                     if integer and value != value.to_integral_value():
                         continue
                     return str(int(value)) if integer else format(value, "f"), candidate.confidence
