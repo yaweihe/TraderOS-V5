@@ -1,0 +1,193 @@
+package com.traderos.trade;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.traderos.auth.UserPrincipal;
+import com.traderos.common.ApiResponse;
+import jakarta.validation.Valid;
+import jakarta.validation.constraints.*;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.core.io.ByteArrayResource;
+import org.springframework.http.*;
+import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.jdbc.support.GeneratedKeyHolder;
+import org.springframework.security.core.annotation.AuthenticationPrincipal;
+import org.springframework.transaction.annotation.Transactional;
+import org.springframework.util.LinkedMultiValueMap;
+import org.springframework.util.MultiValueMap;
+import org.springframework.web.bind.annotation.*;
+import org.springframework.web.client.RestClient;
+import org.springframework.web.multipart.MultipartFile;
+import org.springframework.web.server.ResponseStatusException;
+
+import java.math.BigDecimal;
+import java.security.MessageDigest;
+import java.time.LocalDateTime;
+import java.util.*;
+
+/**
+ * 导入交易截图并编排 OCR、股票匹配、置信度门控与成交保存。
+ * 图片只在内存中处理，数据库仅保存 SHA-256 摘要和结构化识别结果。
+ */
+@RestController
+@RequestMapping("/api/v1/trade-records/imports")
+public class TradeImportController {
+    private static final Set<String> ALLOWED_TYPES = Set.of("image/png", "image/jpeg");
+    private final RestClient quant;
+    private final JdbcClient jdbc;
+    private final ObjectMapper mapper;
+
+    public TradeImportController(RestClient.Builder builder, JdbcClient jdbc, ObjectMapper mapper,
+                                 @Value("${traderos.quant-base-url}") String baseUrl) {
+        this.quant = builder.baseUrl(baseUrl).build();
+        this.jdbc = jdbc;
+        this.mapper = mapper;
+    }
+
+    /** 高置信结果自动生成成交；其他结果保留为待确认导入草稿。 */
+    @PostMapping(consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
+    @Transactional
+    public ApiResponse<ImportResult> upload(@AuthenticationPrincipal UserPrincipal user,
+                                            @RequestPart("files") List<MultipartFile> files) {
+        validateFiles(files);
+        String batchHash = batchHash(files);
+        boolean duplicate = jdbc.sql("select count(*) from trade_imports where user_id=:userId and batch_hash=:batchHash")
+                .param("userId", user.id()).param("batchHash", batchHash).query(Integer.class).single() > 0;
+        if (duplicate) throw new ResponseStatusException(HttpStatus.CONFLICT, "screenshots already imported");
+        JsonNode recognized = recognize(files);
+        JsonNode fields = recognized.path("fields");
+        Optional<Long> stockId = resolveStock(fields);
+        boolean eligible = recognized.path("autoSaveEligible").asBoolean() && stockId.isPresent();
+        String status = eligible ? "AUTO_SAVED" : "NEEDS_CONFIRMATION";
+        long importId = insertImport(user.id(), status, recognized, files, batchHash);
+        Long recordId = null;
+        if (eligible) {
+            recordId = insertRecord(user.id(), stockId.get(), fields, "截图 OCR 自动导入");
+            linkRecord(importId, recordId);
+        }
+        return ApiResponse.ok(new ImportResult(importId, status, recognized.path("confidence").decimalValue(),
+                fields, recognized.path("fieldConfidence"), recognized.path("warnings"), recordId));
+    }
+
+    /** 用户修订草稿字段后确认入账；已入账导入不能重复确认。 */
+    @PostMapping("/{importId}/confirm")
+    @Transactional
+    public ApiResponse<Map<String, Long>> confirm(@AuthenticationPrincipal UserPrincipal user,
+                                                   @PathVariable long importId,
+                                                   @Valid @RequestBody ConfirmRequest request) {
+        String status = jdbc.sql("select status from trade_imports where id=:id and user_id=:userId")
+                .param("id", importId).param("userId", user.id()).query(String.class).optional()
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "import not found"));
+        if (!"NEEDS_CONFIRMATION".equals(status))
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "import already processed");
+        long stockId = resolveStock(request.symbol(), request.name())
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.UNPROCESSABLE_ENTITY, "stock not found"));
+        JsonNode fields = mapper.valueToTree(request);
+        long recordId = insertRecord(user.id(), stockId, fields, "截图 OCR 人工确认");
+        jdbc.sql("update trade_imports set status='CONFIRMED',trade_record_id=:recordId,fields_json=:fields,confirmed_at=current_timestamp " +
+                        "where id=:id and user_id=:userId")
+                .param("recordId", recordId).param("fields", fields.toString()).param("id", importId)
+                .param("userId", user.id()).update();
+        return ApiResponse.ok(Map.of("id", recordId));
+    }
+
+    private JsonNode recognize(List<MultipartFile> files) {
+        MultiValueMap<String, Object> body = new LinkedMultiValueMap<>();
+        try {
+            for (MultipartFile file : files) {
+                byte[] bytes = file.getBytes();
+                var resource = new ByteArrayResource(bytes) {
+                    @Override public String getFilename() { return "trade-screenshot" + extension(file.getContentType()); }
+                };
+                HttpHeaders headers = new HttpHeaders();
+                headers.setContentType(MediaType.parseMediaType(Objects.requireNonNull(file.getContentType())));
+                body.add("files", new HttpEntity<>(resource, headers));
+            }
+            return quant.post().uri("/internal/v1/ocr/trade-screenshots")
+                    .contentType(MediaType.MULTIPART_FORM_DATA).body(body).retrieve().body(JsonNode.class);
+        } catch (Exception exc) {
+            throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "OCR unavailable", exc);
+        }
+    }
+
+    private long insertImport(long userId, String status, JsonNode recognized, List<MultipartFile> files, String batchHash) {
+        var keyHolder = new GeneratedKeyHolder();
+        jdbc.sql("insert into trade_imports(user_id,status,confidence,fields_json,warnings_json,file_hashes_json,batch_hash) " +
+                        "values (:userId,:status,:confidence,:fields,:warnings,:hashes,:batchHash)")
+                .param("userId", userId).param("status", status)
+                .param("confidence", recognized.path("confidence").decimalValue())
+                .param("fields", recognized.path("fields").toString())
+                .param("warnings", recognized.path("warnings").toString())
+                .param("hashes", mapper.valueToTree(files.stream().map(this::hash).toList()).toString())
+                .param("batchHash", batchHash)
+                .update(keyHolder, "id");
+        return Objects.requireNonNull(keyHolder.getKey()).longValue();
+    }
+
+    private long insertRecord(long userId, long stockId, JsonNode fields, String note) {
+        var keyHolder = new GeneratedKeyHolder();
+        jdbc.sql("insert into trade_records(user_id,stock_id,side,price,quantity,fee,traded_at,note) " +
+                        "values (:userId,:stockId,:side,:price,:quantity,:fee,:tradedAt,:note)")
+                .param("userId", userId).param("stockId", stockId).param("side", fields.path("side").asText())
+                .param("price", new BigDecimal(fields.path("price").asText()))
+                .param("quantity", new BigDecimal(fields.path("quantity").asText()))
+                .param("fee", new BigDecimal(fields.path("fee").asText("0")))
+                .param("tradedAt", LocalDateTime.parse(fields.path("tradedAt").asText())).param("note", note)
+                .update(keyHolder, "id");
+        return Objects.requireNonNull(keyHolder.getKey()).longValue();
+    }
+
+    private void linkRecord(long importId, long recordId) {
+        jdbc.sql("update trade_imports set trade_record_id=:recordId,confirmed_at=current_timestamp where id=:id")
+                .param("recordId", recordId).param("id", importId).update();
+    }
+
+    private Optional<Long> resolveStock(JsonNode fields) {
+        return resolveStock(fields.path("symbol").asText(null), fields.path("name").asText(null));
+    }
+
+    private Optional<Long> resolveStock(String symbol, String name) {
+        if (symbol != null)
+            return jdbc.sql("select id from stocks where symbol=:symbol and status='ACTIVE'").param("symbol", symbol).query(Long.class).optional();
+        if (name != null)
+            return jdbc.sql("select id from stocks where name=:name and status='ACTIVE'").param("name", name).query(Long.class).optional();
+        return Optional.empty();
+    }
+
+    private void validateFiles(List<MultipartFile> files) {
+        if (files == null || files.isEmpty() || files.size() > 4)
+            throw new ResponseStatusException(HttpStatus.UNPROCESSABLE_ENTITY, "upload 1 to 4 files");
+        for (MultipartFile file : files) {
+            if (!ALLOWED_TYPES.contains(file.getContentType()))
+                throw new ResponseStatusException(HttpStatus.UNSUPPORTED_MEDIA_TYPE, "unsupported image type");
+            if (file.isEmpty() || file.getSize() > 10L * 1024 * 1024)
+                throw new ResponseStatusException(HttpStatus.UNPROCESSABLE_ENTITY, "invalid image size");
+        }
+    }
+
+    private String hash(MultipartFile file) {
+        try {
+            return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(file.getBytes()));
+        } catch (Exception exc) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "cannot read image", exc);
+        }
+    }
+
+    /** 同一用户上传相同图片集合时生成相同指纹，文件顺序不影响结果。 */
+    private String batchHash(List<MultipartFile> files) {
+        try {
+            String canonical = files.stream().map(this::hash).sorted().reduce("", String::concat);
+            return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(canonical.getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+        } catch (Exception exc) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "cannot fingerprint images", exc);
+        }
+    }
+
+    private static String extension(String contentType) { return "image/png".equals(contentType) ? ".png" : ".jpg"; }
+
+    public record ImportResult(long importId, String status, BigDecimal confidence, JsonNode fields,
+                               JsonNode fieldConfidence, JsonNode warnings, Long tradeRecordId) {}
+    public record ConfirmRequest(String symbol, String name, @Pattern(regexp="BUY|SELL") String side,
+                                 @NotNull @Positive BigDecimal price, @NotNull @Positive BigDecimal quantity,
+                                 @NotNull @PositiveOrZero BigDecimal fee, @NotNull LocalDateTime tradedAt) {}
+}

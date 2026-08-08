@@ -24,6 +24,9 @@ const records = ref<any[]>([])
 const stats = ref({ tradeCount: 0, buyAmount: 0, sellAmount: 0, totalFee: 0 })
 const planForm = reactive({ tradeType: 'SWING', thesis: '', targetPrice: '', stopPrice: '', plannedPositionPct: 10 })
 const recordForm = reactive({ side: 'BUY', price: '', quantity: '', fee: 0, note: '' })
+const screenshotFiles = ref<any[]>([])
+const importResult = ref<any>()
+const importing = ref(false)
 
 function logout() {
   localStorage.removeItem('accessToken')
@@ -94,6 +97,36 @@ async function createRecord() {
   await loadTrades(); ElMessage.success('成交记录已保存')
 }
 
+async function importScreenshots() {
+  if (!screenshotFiles.value.length) return ElMessage.warning('请选择交易截图')
+  const form = new FormData()
+  screenshotFiles.value.forEach(item => form.append('files', item.raw))
+  importing.value = true
+  try {
+    const response = await api.post('/trade-records/imports', form)
+    importResult.value = response.data.data
+    if (importResult.value.status === 'AUTO_SAVED') {
+      screenshotFiles.value = []
+      await loadTrades()
+      ElMessage.success('截图识别成功，成交已自动保存')
+    } else {
+      ElMessage.warning('部分字段需要确认后保存')
+    }
+  } catch (error: any) {
+    if (error.response?.status === 409) ElMessage.warning('这组截图已经导入过，不会重复记账')
+    else ElMessage.error('截图识别失败，请稍后重试或手工录入')
+  } finally { importing.value = false }
+}
+
+async function confirmImport() {
+  const fields = importResult.value.fields
+  await api.post(`/trade-records/imports/${importResult.value.importId}/confirm`, fields)
+  importResult.value.status = 'CONFIRMED'
+  screenshotFiles.value = []
+  await loadTrades()
+  ElMessage.success('识别结果已确认并保存')
+}
+
 onMounted(async () => {
   const response = await api.get('/watchlist')
   stocks.value = response.data.data
@@ -152,6 +185,28 @@ onMounted(async () => {
       </template>
 
       <template v-else>
+        <section class="upload-card">
+          <div><h3>上传当天交易截图</h3><p>支持同一笔交易的行情页和交易详情页，最多 4 张。高置信结果自动保存，其余需确认。</p></div>
+          <el-upload v-model:file-list="screenshotFiles" drag multiple :limit="4" :auto-upload="false" accept="image/png,image/jpeg">
+            <div class="upload-copy">拖入截图，或点击选择文件</div>
+            <template #tip><small>PNG/JPEG，单张不超过 10MB；图片识别后不长期保存</small></template>
+          </el-upload>
+          <el-button type="primary" :loading="importing" :disabled="!screenshotFiles.length" @click="importScreenshots">识别并保存</el-button>
+          <div v-if="importResult" class="ocr-result">
+            <div><b>{{ importResult.status === 'AUTO_SAVED' ? '已自动保存' : importResult.status === 'CONFIRMED' ? '已确认保存' : '待确认' }}</b><span>置信度 {{ Math.round(importResult.confidence * 100) }}%</span></div>
+            <el-form label-position="top" :disabled="importResult.status !== 'NEEDS_CONFIRMATION'">
+              <el-form-item label="证券代码"><el-input v-model="importResult.fields.symbol"/></el-form-item>
+              <el-form-item label="证券名称"><el-input v-model="importResult.fields.name"/></el-form-item>
+              <el-form-item label="方向"><el-select v-model="importResult.fields.side"><el-option label="买入" value="BUY"/><el-option label="卖出" value="SELL"/></el-select></el-form-item>
+              <el-form-item label="成交时间"><el-input v-model="importResult.fields.tradedAt"/></el-form-item>
+              <el-form-item label="价格"><el-input v-model="importResult.fields.price"/></el-form-item>
+              <el-form-item label="数量"><el-input v-model="importResult.fields.quantity"/></el-form-item>
+              <el-form-item label="费用"><el-input v-model="importResult.fields.fee"/></el-form-item>
+            </el-form>
+            <el-alert v-for="warning in importResult.warnings" :key="warning" :title="warning" type="warning" :closable="false"/>
+            <el-button v-if="importResult.status === 'NEEDS_CONFIRMATION'" type="warning" @click="confirmImport">确认字段并保存</el-button>
+          </div>
+        </section>
         <section class="trade-stats"><article><small>成交笔数</small><strong>{{ stats.tradeCount }}</strong></article><article><small>买入金额</small><strong>{{ stats.buyAmount }}</strong></article><article><small>卖出金额</small><strong>{{ stats.sellAmount }}</strong></article><article><small>累计费用</small><strong>{{ stats.totalFee }}</strong></article></section>
         <section class="trade-grid">
           <article class="form-card"><h3>新建交易计划 · {{ selected?.name }}</h3><el-select v-model="planForm.tradeType"><el-option label="波段" value="SWING"/><el-option label="趋势" value="TREND"/><el-option label="低吸" value="PULLBACK"/></el-select><el-input v-model="planForm.thesis" type="textarea" :rows="3" placeholder="交易逻辑"/><el-input v-model="planForm.targetPrice" placeholder="目标价格（可选）"/><el-input v-model="planForm.stopPrice" placeholder="止损价格"/><el-input-number v-model="planForm.plannedPositionPct" :min="0.01" :max="100"/><el-button type="primary" @click="createPlan">保存计划</el-button></article>

@@ -72,11 +72,15 @@ Fixture 主数据源会为 `000002` 模拟失败，以验证自动降级到第�
 - `POST|GET /api/v1/trade-plans`：创建和查询交易计划
 - `POST|GET /api/v1/trade-records`：创建和查询手工成交记录
 - `GET /api/v1/trade-records/stats`：成交次数、买卖金额和费用摘要
+- `POST /api/v1/trade-records/imports`：上传 1–4 张交易截图，识别并按置信度自动保存或生成草稿
+- `POST /api/v1/trade-records/imports/{id}/confirm`：修订低置信识别草稿后确认入账
 - `GET /internal/v1/engine/capabilities`：查询量化插件能力
 - `POST /internal/v1/configs/validate`：校验指标引用、插件和依赖 DAG
 - `POST /internal/v1/analyses`：执行配置快照
 
 Phase 2 内置 `sma`、`rate_of_change`、`normalized_range` 插件和线性评分变换。示例策略仅用于验证配置执行框架，不来源于参考附件，也不构成交易建议。策略管理和规则 DSL 发布界面属于 Phase 4。
+
+截图导入使用 RapidOCR 的本地 ONNX 模型，不把图片发送给第三方 OCR 服务。图片在内存中识别后丢弃，只保留 SHA-256 摘要、结构化字段与置信度；重复图片集合会被拒绝，低置信结果必须人工确认。
 
 ## 安全说明
 

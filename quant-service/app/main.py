@@ -1,9 +1,10 @@
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, File, HTTPException, Query, UploadFile
 
 from .models import DataEnvelope, Period
 from .providers import FixtureProvider, ProviderUnavailable
 from .service import MarketDataService
 from .analysis import AnalysisEngine, AnalysisRequest, SAMPLE_STRATEGY, StrategySpec, validate_strategy
+from .ocr import ScreenshotOcrService
 
 app = FastAPI(title="TraderOS Data Platform", version="5.0.0")
 service = MarketDataService([
@@ -11,6 +12,7 @@ service = MarketDataService([
     FixtureProvider("fixture-secondary"),
 ])
 analysis_engine = AnalysisEngine(service)
+ocr_service = ScreenshotOcrService()
 
 
 @app.get("/health")
@@ -60,3 +62,19 @@ async def analyze(request: AnalysisRequest) -> dict:
         return await analysis_engine.analyze(request)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail={"code": "INVALID_STRATEGY", "message": str(exc)}) from exc
+
+
+@app.post("/internal/v1/ocr/trade-screenshots")
+async def recognize_trade_screenshots(files: list[UploadFile] = File(...)) -> dict:
+    """识别一至四张同一笔交易截图；不返回 OCR 原始全文。"""
+    if not 1 <= len(files) <= 4:
+        raise HTTPException(status_code=422, detail={"code": "INVALID_FILE_COUNT"})
+    images = []
+    for file in files:
+        if file.content_type not in {"image/png", "image/jpeg"}:
+            raise HTTPException(status_code=415, detail={"code": "UNSUPPORTED_FILE_TYPE"})
+        content = await file.read()
+        if not content or len(content) > 10 * 1024 * 1024:
+            raise HTTPException(status_code=422, detail={"code": "INVALID_FILE_SIZE"})
+        images.append(content)
+    return ocr_service.recognize(images)
