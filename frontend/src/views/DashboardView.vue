@@ -187,6 +187,9 @@ async function importScreenshots() {
   try {
     const response = await api.post('/trade-records/imports', form)
     importResult.value = response.data.data
+    if (!Array.isArray(importResult.value.trades) || !importResult.value.trades.length) {
+      importResult.value.trades = [{ ...importResult.value.fields }]
+    }
     if (importResult.value.status === 'AUTO_SAVED') {
       screenshotFiles.value = []
       await loadTrades()
@@ -206,12 +209,11 @@ async function importScreenshots() {
 }
 
 async function confirmImport() {
-  const fields = importResult.value.fields
-  await api.post(`/trade-records/imports/${importResult.value.importId}/confirm`, fields)
+  await api.post(`/trade-records/imports/${importResult.value.importId}/confirm`, { trades: importResult.value.trades })
   importResult.value.status = 'CONFIRMED'
   screenshotFiles.value = []
   await loadTrades()
-  ElMessage.success('识别结果已确认并保存')
+  ElMessage.success(`已确认并保存 ${importResult.value.trades.length} 笔成交`)
 }
 
 async function importHoldingSnapshot() {
@@ -333,16 +335,19 @@ onMounted(async () => {
           <el-button type="primary" :loading="importing" :disabled="!screenshotFiles.length" @click="importScreenshots">识别并保存</el-button>
           <div v-if="importResult" class="ocr-result">
             <div><b>{{ importResult.status === 'AUTO_SAVED' ? '已自动保存' : importResult.status === 'CONFIRMED' ? '已确认保存' : importResult.status === 'DUPLICATE' ? '已导入' : '待确认' }}</b><span>置信度 {{ Math.round(importResult.confidence * 100) }}%</span></div>
-            <el-form label-position="top" :disabled="importResult.status !== 'NEEDS_CONFIRMATION'">
-              <el-form-item label="证券代码"><el-input v-model="importResult.fields.symbol"/></el-form-item>
-              <el-form-item label="证券名称"><el-input v-model="importResult.fields.name"/></el-form-item>
-              <el-form-item label="方向"><el-select v-model="importResult.fields.side"><el-option label="买入" value="BUY"/><el-option label="卖出" value="SELL"/></el-select></el-form-item>
-              <el-form-item label="成交时间"><el-input v-model="importResult.fields.tradedAt"/></el-form-item>
-              <el-form-item label="价格"><el-input v-model="importResult.fields.price"/></el-form-item>
-              <el-form-item label="数量"><el-input v-model="importResult.fields.quantity"/></el-form-item>
-              <el-form-item label="成交金额"><el-input v-model="importResult.fields.amount" disabled/></el-form-item>
-              <el-form-item label="交易手续费"><el-input v-model="importResult.fields.fee"/></el-form-item>
-            </el-form>
+            <div v-for="(trade, index) in importResult.trades" :key="`${trade.symbol}-${trade.tradedAt}-${index}`" class="ocr-trade-draft">
+              <h4>第 {{ index + 1 }} 笔 · {{ trade.name || '待补充标的' }}</h4>
+              <el-form label-position="top" :disabled="importResult.status !== 'NEEDS_CONFIRMATION'">
+                <el-form-item label="证券代码"><el-input v-model="trade.symbol"/></el-form-item>
+                <el-form-item label="证券名称"><el-input v-model="trade.name"/></el-form-item>
+                <el-form-item label="方向"><el-select v-model="trade.side"><el-option label="买入" value="BUY"/><el-option label="卖出" value="SELL"/></el-select></el-form-item>
+                <el-form-item label="成交时间"><el-input v-model="trade.tradedAt"/></el-form-item>
+                <el-form-item label="价格"><el-input v-model="trade.price"/></el-form-item>
+                <el-form-item label="数量"><el-input v-model="trade.quantity"/></el-form-item>
+                <el-form-item label="成交金额"><el-input v-model="trade.amount" disabled/></el-form-item>
+                <el-form-item label="交易手续费"><el-input v-model="trade.fee"/></el-form-item>
+              </el-form>
+            </div>
             <el-alert v-for="warning in importResult.warnings" :key="warning" :title="warning" type="warning" :closable="false"/>
             <el-button v-if="importResult.status === 'NEEDS_CONFIRMATION'" type="warning" @click="confirmImport">确认字段并保存</el-button>
           </div>

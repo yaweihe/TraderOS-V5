@@ -32,7 +32,7 @@ import java.util.*;
 @RestController
 @RequestMapping("/api/v1/trade-records/imports")
 public class TradeImportController {
-    private static final int OCR_PARSER_VERSION = 4;
+    private static final int OCR_PARSER_VERSION = 5;
     private static final Set<String> ALLOWED_TYPES = Set.of("image/png", "image/jpeg");
     private final RestClient quant;
     private final JdbcClient jdbc;
@@ -87,31 +87,35 @@ public class TradeImportController {
             }
         }
         return ApiResponse.ok(new ImportResult(importId, status, recognized.path("confidence").decimalValue(),
-                fields, recognized.path("fieldConfidence"), recognized.path("warnings"),
+                fields, recognized.path("trades"), recognized.path("fieldConfidence"), recognized.path("warnings"),
                 recordIds.isEmpty() ? null : recordIds.get(0), recordIds));
     }
 
-    /** 用户修订草稿字段后确认入账；已入账导入不能重复确认。 */
+    /** 用户逐笔修订多标的草稿后整批入账；确认的合法证券身份可补入本地主数据。 */
     @PostMapping("/{importId}/confirm")
     @Transactional
-    public ApiResponse<Map<String, Long>> confirm(@AuthenticationPrincipal UserPrincipal user,
-                                                   @PathVariable long importId,
-                                                   @Valid @RequestBody ConfirmRequest request) {
+    public ApiResponse<Map<String, List<Long>>> confirm(@AuthenticationPrincipal UserPrincipal user,
+                                                         @PathVariable long importId,
+                                                         @Valid @RequestBody ConfirmBatchRequest request) {
         String status = jdbc.sql("select status from trade_imports where id=:id and user_id=:userId")
                 .param("id", importId).param("userId", user.id()).query(String.class).optional()
                 .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "import not found"));
         if (!"NEEDS_CONFIRMATION".equals(status))
             throw new ResponseStatusException(HttpStatus.CONFLICT, "import already processed");
-        long stockId = resolveStock(request.symbol(), request.name())
-                .orElseThrow(() -> new ResponseStatusException(HttpStatus.UNPROCESSABLE_ENTITY, "stock not found"));
-        JsonNode fields = mapper.valueToTree(request);
-        long recordId = insertRecord(user.id(), stockId, fields, "截图 OCR 人工确认");
-        linkRecord(importId, recordId, 0);
+        List<Long> recordIds = new ArrayList<>();
+        for (int index = 0; index < request.trades().size(); index++) {
+            ConfirmRequest trade = request.trades().get(index);
+            long stockId = resolveOrCreateConfirmedStock(trade.symbol(), trade.name());
+            long recordId = insertRecord(user.id(), stockId, mapper.valueToTree(trade), "截图 OCR 人工确认");
+            linkRecord(importId, recordId, index);
+            recordIds.add(recordId);
+        }
+        JsonNode fields = mapper.valueToTree(request.trades().get(0));
         jdbc.sql("update trade_imports set status='CONFIRMED',trade_record_id=:recordId,fields_json=:fields,confirmed_at=current_timestamp " +
                         "where id=:id and user_id=:userId")
-                .param("recordId", recordId).param("fields", fields.toString()).param("id", importId)
+                .param("recordId", recordIds.get(0)).param("fields", fields.toString()).param("id", importId)
                 .param("userId", user.id()).update();
-        return ApiResponse.ok(Map.of("id", recordId));
+        return ApiResponse.ok(Map.of("ids", recordIds));
     }
 
     private JsonNode recognize(List<MultipartFile> files) {
@@ -233,6 +237,21 @@ public class TradeImportController {
         return Optional.empty();
     }
 
+    /** 用户确认后的六位 A 股代码可作为临时主数据；后续全量同步会用权威名称覆盖。 */
+    private long resolveOrCreateConfirmedStock(String symbol, String name) {
+        Optional<Long> existing = resolveStock(symbol, name);
+        if (existing.isPresent()) return existing.get();
+        if (symbol == null || !symbol.matches("[0368]\\d{5}") || name == null || name.isBlank())
+            throw new ResponseStatusException(HttpStatus.UNPROCESSABLE_ENTITY, "invalid stock identity");
+        String exchange = symbol.startsWith("6") ? "SH" : symbol.startsWith("8") ? "BJ" : "SZ";
+        jdbc.sql("insert into stocks(market,symbol,name,exchange,status,data_source,source_updated_at) " +
+                        "values ('CN',:symbol,:name,:exchange,'ACTIVE','OCR_CONFIRMED',current_timestamp) " +
+                        "on duplicate key update name=values(name),status='ACTIVE',data_source='OCR_CONFIRMED'," +
+                        "source_updated_at=current_timestamp")
+                .param("symbol", symbol).param("name", name.trim()).param("exchange", exchange).update();
+        return resolveStock(symbol, name).orElseThrow();
+    }
+
     /** OCR 可只识别出名称；匹配股票主数据后统一回填标准证券代码和名称。 */
     private void normalizeStock(JsonNode fields, long stockId) {
         StockIdentity stock = jdbc.sql("select symbol,name from stocks where id=:id")
@@ -274,17 +293,19 @@ public class TradeImportController {
 
     private static String extension(String contentType) { return "image/png".equals(contentType) ? ".png" : ".jpg"; }
 
-    public record ImportResult(long importId, String status, BigDecimal confidence, JsonNode fields,
+    public record ImportResult(long importId, String status, BigDecimal confidence, JsonNode fields, JsonNode trades,
                                JsonNode fieldConfidence, JsonNode warnings, Long tradeRecordId,
                                List<Long> tradeRecordIds) {}
     private record ExistingImport(long id, int parserVersion, BigDecimal confidence, JsonNode fields,
                                   JsonNode fieldConfidence, JsonNode warnings, Long tradeRecordId) {
         ImportResult asDuplicate(List<Long> recordIds) {
-            return new ImportResult(id, "DUPLICATE", confidence, fields, fieldConfidence, warnings,
+            return new ImportResult(id, "DUPLICATE", confidence, fields,
+                    com.fasterxml.jackson.databind.node.JsonNodeFactory.instance.arrayNode(), fieldConfidence, warnings,
                     tradeRecordId, recordIds);
         }
     }
     private record StockIdentity(String symbol, String name) {}
+    public record ConfirmBatchRequest(@NotEmpty @Size(max=20) List<@Valid ConfirmRequest> trades) {}
     public record ConfirmRequest(String symbol, String name, @Pattern(regexp="BUY|SELL") String side,
                                  @NotNull @Positive BigDecimal price, @NotNull @Positive BigDecimal quantity,
                                  @NotNull @PositiveOrZero BigDecimal fee, @NotNull LocalDateTime tradedAt) {}
