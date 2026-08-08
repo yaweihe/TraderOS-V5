@@ -267,9 +267,9 @@ public class TradeImportController {
     private long resolveOrCreateConfirmedStock(String symbol, String name) {
         Optional<Long> existing = resolveStock(symbol, name);
         if (existing.isPresent()) return existing.get();
-        if (symbol == null || !symbol.matches("[03568]\\d{5}") || name == null || name.isBlank())
+        if (symbol == null || !symbol.matches("[0345689]\\d{5}") || name == null || name.isBlank())
             throw new ResponseStatusException(HttpStatus.UNPROCESSABLE_ENTITY, "invalid stock identity");
-        String exchange = symbol.startsWith("6") ? "SH" : symbol.startsWith("8") ? "BJ" : "SZ";
+        String exchange = symbol.matches("[489].*") ? "BJ" : symbol.matches("[56].*") ? "SH" : "SZ";
         jdbc.sql("insert into stocks(market,symbol,name,exchange,status,data_source,source_updated_at) " +
                         "values ('CN',:symbol,:name,:exchange,'ACTIVE','OCR_CONFIRMED',current_timestamp) " +
                         "on duplicate key update name=values(name),status='ACTIVE',data_source='OCR_CONFIRMED'," +

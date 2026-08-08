@@ -255,7 +255,7 @@ class TradeScreenshotParser:
         # 避免把日期、成交量及图表坐标误判为证券代码。
         candidates = [line for line in lines if line.y < 450 or any(marker in line.text for marker in ("沪", "深", "京", "股通"))]
         for line in sorted(candidates, key=lambda item: item.y):
-            match = re.search(r"(?<!\d)([03668]\d{5})(?!\d)", line.text.replace(" ", ""))
+            match = re.search(r"(?<!\d)([0345689]\d{5})(?!\d)", line.text.replace(" ", ""))
             if match:
                 return match.group(1)
         return None

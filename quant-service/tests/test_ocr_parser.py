@@ -50,6 +50,18 @@ class TradeScreenshotParserTest(unittest.TestCase):
         self.assertIsNone(result["fields"]["symbol"])
         self.assertEqual("光迅科技", result["fields"]["name"])
 
+    def test_beijing_exchange_920_symbol_is_recognized(self):
+        market = [line("示例北交所", y=10), line("920510 京股", y=30), line("分时", y=50)]
+        trade = [
+            line("示例北交所", y=10), line("交易记录", y=100), line("买入", y=120),
+            line("2026-08-07 10:00:00", x=100, y=120),
+            line("价格", y=160), line("22.960", x=220, y=160),
+            line("数量", y=195), line("100", x=220, y=195),
+            line("费用", x=400, y=195), line("5.00", x=600, y=195),
+        ]
+        result = TradeScreenshotParser().parse([market, trade])
+        self.assertEqual("920510", result["fields"]["symbol"])
+
     def test_multiple_trade_blocks_are_all_parsed(self):
         trade = [line("中钨高新", x=400, y=20), line("交易记录", x=20, y=100)]
         actions = [("买入", "15:00:00", "67.010", "100", "5.07"),
