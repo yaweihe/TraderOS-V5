@@ -50,6 +50,7 @@ class StrategySpec(BaseModel):
     minimumDataQuality: float = Field(default=0.5, ge=0, le=1)
     indicators: List[IndicatorSpec] = Field(min_length=1)
     dimensions: List[DimensionSpec] = Field(min_length=1)
+    rules: List[Dict[str, Any]] = []
 
 
 class AnalysisRequest(BaseModel):
@@ -122,6 +123,58 @@ def validate_strategy(strategy: StrategySpec) -> List[str]:
         topological_order(strategy.indicators)
     except ValueError as exc:
         errors.append(str(exc))
+    errors.extend(validate_rules(strategy.rules))
+    return errors
+
+
+RULE_OPERATORS = {"eq", "ne", "gt", "gte", "lt", "lte", "between", "in", "exists"}
+RULE_ACTIONS = {"block_conclusion", "set_permission", "reduce_confidence", "limit_position"}
+
+
+def validate_rules(rules: List[Dict[str, Any]]) -> List[str]:
+    """只接受结构化白名单 DSL，禁止动态表达式和任意代码。"""
+    errors: List[str] = []
+    ids = [rule.get("id") for rule in rules]
+    if any(not value for value in ids) or len(ids) != len(set(ids)):
+        errors.append("rule ids must be present and unique")
+
+    def validate_condition(value: Any, path: str) -> None:
+        if not isinstance(value, dict):
+            errors.append(f"{path} must be an object")
+            return
+        combinators = [key for key in ("all", "any", "not") if key in value]
+        if combinators:
+            if len(combinators) != 1 or len(value) != 1:
+                errors.append(f"{path} must contain one logical operator")
+                return
+            key = combinators[0]
+            children = value[key]
+            if key == "not":
+                validate_condition(children, f"{path}.not")
+            elif not isinstance(children, list) or not children:
+                errors.append(f"{path}.{key} must be a non-empty list")
+            else:
+                for index, child in enumerate(children):
+                    validate_condition(child, f"{path}.{key}[{index}]")
+            return
+        if not isinstance(value.get("fact"), str) or not value["fact"]:
+            errors.append(f"{path}.fact is required")
+        if value.get("op") not in RULE_OPERATORS:
+            errors.append(f"{path}.op is unsupported")
+        if value.get("op") != "exists" and "value" not in value:
+            errors.append(f"{path}.value is required")
+
+    for index, rule in enumerate(rules):
+        if not isinstance(rule.get("priority"), int):
+            errors.append(f"rules[{index}].priority must be an integer")
+        validate_condition(rule.get("when"), f"rules[{index}].when")
+        actions = rule.get("then")
+        if not isinstance(actions, list) or not actions:
+            errors.append(f"rules[{index}].then must be a non-empty list")
+            continue
+        for action_index, action in enumerate(actions):
+            if not isinstance(action, dict) or action.get("action") not in RULE_ACTIONS:
+                errors.append(f"rules[{index}].then[{action_index}].action is unsupported")
     return errors
 
 

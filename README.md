@@ -1,6 +1,6 @@
 # TraderOS V5.0
 
-AI 个人职业交易操作系统。Phase 2 已提供登录、A 股主数据、自选列表、统一行情、可配置技术分析、交易计划和手工成交日志。
+AI 个人职业交易操作系统。当前已完成基础行情、交易日志、OCR、复盘，并进入 Phase 4 策略规则引擎开发。
 
 > 当前行情全部来自确定性 fixture，仅用于开发验收。系统输出不构成投资建议。
 
@@ -96,6 +96,17 @@ Phase 2 内置 `sma`、`rate_of_change`、`normalized_range` 插件和线性评�
 - `POST /internal/v1/review-tasks`：生成带模型、提示版本和事实引用的复盘结果
 
 当前默认复盘 Provider 为本地确定性引擎，不需要外部密钥；它用于验证事实汇总、纪律规则、版本追踪和持久化链路，不提供行情预测。后续接入大模型时必须继续使用脱敏事实契约，且不得把密钥、截图或其他用户数据写入日志。
+
+## Phase 4 API
+
+- `GET|POST /api/v1/strategies`：查询或新建本人策略草稿
+- `GET /api/v1/strategies/{id}`：读取本人策略草稿
+- `PUT /api/v1/strategies/{id}/draft`：保存可编辑草稿
+- `POST /api/v1/strategies/{id}/validate`：校验指标 DAG 与白名单规则 DSL
+- `POST /api/v1/strategies/{id}/publish`：发布不可变新版本
+- `GET /api/v1/strategies/{id}/versions`：查询历史发布版本
+
+规则 DSL 只允许文档约定的比较、逻辑操作符和风险动作，不执行 Python、JavaScript、SQL 或动态表达式。当前切片完成草稿、校验和发布链路；规则执行、模拟运行、版本差异与回滚将在后续 Phase 4 切片完成。
 
 ## 安全说明
 

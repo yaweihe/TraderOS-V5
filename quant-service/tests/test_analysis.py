@@ -38,6 +38,26 @@ class AnalysisEngineTest(unittest.IsolatedAsyncioTestCase):
         })
         self.assertIn("indicator dependency cycle detected", validate_strategy(strategy))
 
+    def test_rule_dsl_accepts_whitelist_and_rejects_dynamic_actions(self):
+        valid = SAMPLE_STRATEGY.model_copy(update={"rules": [{
+            "id": "quality-gate", "priority": 100,
+            "when": {"all": [
+                {"fact": "quality.overall", "op": "lt", "value": 0.65},
+                {"fact": "quality.quote", "op": "exists"},
+            ]},
+            "then": [{"action": "block_conclusion", "reason": "insufficient_data"}],
+        }]})
+        self.assertEqual([], validate_strategy(valid))
+
+        invalid = SAMPLE_STRATEGY.model_copy(update={"rules": [{
+            "id": "unsafe", "priority": 1,
+            "when": {"fact": "score", "op": "eval", "value": "__import__('os')"},
+            "then": [{"action": "run_script"}],
+        }]})
+        errors = validate_strategy(invalid)
+        self.assertTrue(any("op is unsupported" in error for error in errors))
+        self.assertTrue(any("action is unsupported" in error for error in errors))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -20,7 +20,7 @@ const recordStockId = ref<number>()
 const quote = ref<QuoteEnvelope>()
 const loading = ref(false)
 const chartEl = ref<HTMLDivElement>()
-const activePanel = ref<'market' | 'analysis' | 'trades' | 'review'>('market')
+const activePanel = ref<'market' | 'analysis' | 'trades' | 'review' | 'strategy'>('market')
 const analysis = ref<any>()
 const analysisHistory = ref<any[]>([])
 const plans = ref<any[]>([])
@@ -49,10 +49,73 @@ const watchlistOptions = ref<Stock[]>([])
 const watchlistSearchId = ref<number>()
 const stockSyncing = ref(false)
 const stockSyncStatus = ref<any>()
+const strategies = ref<any[]>([])
+const selectedStrategy = ref<any>()
+const strategyName = ref('稳健波段策略')
+const strategyJson = ref(JSON.stringify({
+  key: 'balanced-swing', version: 1, minimumDataQuality: 0.65,
+  indicators: [{ id: 'daily_range', plugin: 'normalized_range', timeframe: '1d', params: { window: 14 } }],
+  dimensions: [{ id: 'stability', weight: 1, components: [{ indicator: 'daily_range', weight: 1, transform: { type: 'inverse_linear', min: 0.01, max: 0.18 } }] }],
+  rules: [{ id: 'quality-gate', priority: 100, when: { fact: 'quality.overall', op: 'lt', value: 0.65 }, then: [{ action: 'block_conclusion', reason: 'insufficient_data' }] }],
+}, null, 2))
+const strategyValidation = ref<any>()
+const strategySaving = ref(false)
 
 function logout() {
   localStorage.removeItem('accessToken')
   location.assign('/login')
+}
+
+async function loadStrategies() {
+  activePanel.value = 'strategy'
+  strategies.value = (await api.get('/strategies')).data.data
+}
+
+async function selectStrategy(item: any) {
+  selectedStrategy.value = (await api.get(`/strategies/${item.id}`)).data.data
+  strategyName.value = selectedStrategy.value.name
+  strategyJson.value = JSON.stringify(selectedStrategy.value.draftJson, null, 2)
+  strategyValidation.value = undefined
+}
+
+function parseStrategyConfig() {
+  try { return JSON.parse(strategyJson.value) }
+  catch { ElMessage.error('策略配置不是合法 JSON'); return undefined }
+}
+
+async function saveStrategy() {
+  const config = parseStrategyConfig()
+  if (!config) return
+  strategySaving.value = true
+  try {
+    const response = selectedStrategy.value
+      ? await api.put(`/strategies/${selectedStrategy.value.id}/draft`, { name: strategyName.value, config })
+      : await api.post('/strategies', { name: strategyName.value, config })
+    selectedStrategy.value = response.data.data
+    await loadStrategies()
+    ElMessage.success('策略草稿已保存')
+  } finally { strategySaving.value = false }
+}
+
+async function validateStrategy() {
+  if (!selectedStrategy.value) return ElMessage.warning('请先保存策略草稿')
+  strategyValidation.value = (await api.post(`/strategies/${selectedStrategy.value.id}/validate`)).data.data
+  strategyValidation.value.valid ? ElMessage.success('策略校验通过') : ElMessage.warning('策略校验未通过')
+}
+
+async function publishStrategy() {
+  if (!selectedStrategy.value) return ElMessage.warning('请先保存策略草稿')
+  try {
+    const version = (await api.post(`/strategies/${selectedStrategy.value.id}/publish`)).data.data
+    await loadStrategies()
+    ElMessage.success(`策略 v${version.versionNo} 已发布`)
+  } catch { ElMessage.error('发布失败，请先检查策略校验结果') }
+}
+
+function newStrategy() {
+  selectedStrategy.value = undefined
+  strategyName.value = '新策略'
+  strategyValidation.value = undefined
 }
 
 async function loadWatchlist() {
@@ -372,6 +435,7 @@ onMounted(async () => {
         <button :class="{ active: activePanel === 'analysis' }" @click="activePanel = 'analysis'">技术分析</button>
         <button :class="{ active: activePanel === 'trades' }" @click="activePanel = 'trades'">交易日志</button>
         <button :class="{ active: activePanel === 'review' }" @click="activePanel = 'review'">交易复盘</button>
+        <button :class="{ active: activePanel === 'strategy' }" @click="loadStrategies">策略规则</button>
       </nav>
       <div class="nav-title watchlist-title"><span>自选股票</span><button title="添加自选" @click="openWatchlistDialog">＋</button></div>
       <button v-for="stock in stocks" :key="stock.id" :class="['stock-row', { active: selected?.id === stock.id }]" @click="loadStock(stock)">
@@ -479,7 +543,7 @@ onMounted(async () => {
         <section class="history-card"><h3>成交记录</h3><p v-if="!records.length" class="empty">暂无成交</p><div v-for="group in groupedBySymbol(records, ['tradedAt'])" :key="group.symbol" class="symbol-group"><h4>{{ group.name }} <small>{{ group.symbol }} · {{ group.items.length }} 笔成交</small></h4><div class="record-table-head"><span>操作</span><span>价格</span><span>数量</span><span>交易时间</span></div><div v-for="item in group.items" :key="item.id" class="record-table-row"><span>{{ item.side === 'BUY' ? '买入' : '卖出' }}</span><b>{{ item.price }}</b><span>{{ item.quantity }} 股</span><time>{{ item.tradedAt }}</time></div></div></section>
       </template>
 
-      <template v-else>
+      <template v-else-if="activePanel === 'review'">
         <section class="analysis-actions">
           <div><h2>AI 交易复盘</h2><p>按日、自然周或自然月汇总成交配对、费用、纪律和操作质量</p></div>
           <div><el-date-picker v-model="reviewDate" type="date" value-format="YYYY-MM-DD"/><el-button type="primary" :loading="reviewLoading" @click="generateDailyReview">生成复盘</el-button></div>
@@ -506,6 +570,15 @@ onMounted(async () => {
           <section class="notice"><b>可追溯信息</b><span>模型 {{ dailyReview.result.model }} · 提示版本 {{ dailyReview.result.promptVersion }}。{{ dailyReview.result.disclaimer }}</span></section>
         </template>
         <section class="history-card"><h3>历史复盘</h3><p v-if="!reviewHistory.length" class="empty">暂无复盘</p><div v-for="item in reviewHistory" :key="item.id" class="history-row" @click="loadDailyReview(item.reviewDate)"><span>{{ item.reviewDate }} 至 {{ item.reviewEndDate }}<small>{{ item.model }}</small></span><b>{{ item.promptVersion }}</b><time>{{ item.updatedAt }}</time></div></section>
+      </template>
+
+      <template v-else>
+        <section class="analysis-actions"><div><h2>策略与规则配置</h2><p>草稿可编辑，发布版本不可变；规则仅允许白名单结构化 DSL</p></div><el-button @click="newStrategy">新建策略</el-button></section>
+        <section class="strategy-workspace">
+          <aside class="history-card strategy-list"><h3>我的策略</h3><p v-if="!strategies.length" class="empty">暂无策略</p><button v-for="item in strategies" :key="item.id" :class="{ active: selectedStrategy?.id === item.id }" @click="selectStrategy(item)"><b>{{ item.name }}</b><small>{{ item.strategyKey }} · v{{ item.latestVersion }} · {{ item.status }}</small></button></aside>
+          <article class="history-card strategy-editor"><el-input v-model="strategyName" placeholder="策略名称"/><el-input v-model="strategyJson" type="textarea" :rows="22" spellcheck="false"/><div class="strategy-actions"><el-button type="primary" :loading="strategySaving" @click="saveStrategy">保存草稿</el-button><el-button :disabled="!selectedStrategy" @click="validateStrategy">校验 DSL</el-button><el-button type="success" :disabled="!selectedStrategy" @click="publishStrategy">发布新版本</el-button></div><el-alert v-if="strategyValidation" :type="strategyValidation.valid ? 'success' : 'error'" :title="strategyValidation.valid ? '配置校验通过' : `校验失败：${strategyValidation.errors.join('；')}`" :closable="false"/></article>
+        </section>
+        <section class="notice"><b>安全边界</b><span>禁止执行 Python、JavaScript、SQL 或动态表达式；已发布配置以内容哈希固定，后续修改将创建新版本。</span></section>
       </template>
     </main>
     <el-dialog v-model="watchlistDialogVisible" title="添加自选股票" width="520px">

@@ -44,7 +44,10 @@ async def klines(
 
 @app.get("/internal/v1/engine/capabilities")
 async def capabilities() -> dict:
-    return {"plugins": ["sma", "rate_of_change", "normalized_range"], "engineVersion": "5.0.0-phase2"}
+    return {"plugins": ["sma", "rate_of_change", "normalized_range"],
+            "ruleOperators": ["eq", "ne", "gt", "gte", "lt", "lte", "between", "in", "exists"],
+            "ruleActions": ["block_conclusion", "set_permission", "reduce_confidence", "limit_position"],
+            "engineVersion": "5.0.0-phase4"}
 
 
 @app.get("/internal/v1/strategies/sample")
