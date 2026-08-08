@@ -1,11 +1,24 @@
 import unittest
 
-from app.analysis import AnalysisEngine, AnalysisRequest, SAMPLE_STRATEGY, StrategySpec, validate_strategy
+from app.analysis import (AnalysisEngine, AnalysisRequest, SAMPLE_STRATEGY, StrategySpec,
+                          ma_proximity, ma_spread, price_to_sma, validate_strategy, volume_ratio)
+from app.models import KLine
+from decimal import Decimal
+from datetime import datetime, timedelta
 from app.providers import FixtureProvider
 from app.service import MarketDataService
 
 
 class AnalysisEngineTest(unittest.IsolatedAsyncioTestCase):
+    def test_generic_moving_average_plugins_are_normalized(self):
+        rows = [KLine(timestamp=datetime(2026, 1, 1) + timedelta(days=index),
+                      open=Decimal(index + 1), high=Decimal(index + 1), low=Decimal(index + 1),
+                      close=Decimal(index + 1), volume=100 + index) for index in range(30)]
+        self.assertGreater(price_to_sma(rows, {"window": 5}, {}), 0)
+        self.assertEqual(abs(price_to_sma(rows, {"window": 5}, {})), ma_proximity(rows, {"window": 5}, {}))
+        self.assertGreater(ma_spread(rows, {"fastWindow": 5, "slowWindow": 20}, {}), 0)
+        self.assertGreater(volume_ratio(rows, {"window": 20}, {}), 1)
+
     async def test_sample_strategy_is_deterministic_and_explainable(self):
         engine = AnalysisEngine(MarketDataService([FixtureProvider("primary")], ttl_seconds=60))
         request = AnalysisRequest(symbol="000001", strategy=SAMPLE_STRATEGY)

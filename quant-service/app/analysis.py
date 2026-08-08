@@ -95,10 +95,48 @@ def normalized_range(rows: List[KLine], params: Dict[str, float], _: Dict[str, f
     return float((high - low) / sample[-1].close)
 
 
+def price_to_sma(rows: List[KLine], params: Dict[str, float], _: Dict[str, float]) -> float:
+    """返回最新收盘价相对指定均线的偏离率，跨股票可比较。"""
+    window = _window(params, 20)
+    if len(rows) < window:
+        raise ValueError("insufficient rows for price_to_sma")
+    average = sum((row.close for row in rows[-window:]), Decimal(0)) / window
+    return float(rows[-1].close / average - 1)
+
+
+def ma_proximity(rows: List[KLine], params: Dict[str, float], _: Dict[str, float]) -> float:
+    """返回价格到均线的绝对距离，用于描述回踩接近程度而非预测方向。"""
+    return abs(price_to_sma(rows, params, _))
+
+
+def ma_spread(rows: List[KLine], params: Dict[str, float], _: Dict[str, float]) -> float:
+    """以最新价格归一化两条均线的距离，用于识别收敛状态。"""
+    fast = int(params.get("fastWindow", 5))
+    slow = int(params.get("slowWindow", 20))
+    if fast < 2 or slow <= fast or len(rows) < slow:
+        raise ValueError("invalid or insufficient rows for ma_spread")
+    fast_ma = sum((row.close for row in rows[-fast:]), Decimal(0)) / fast
+    slow_ma = sum((row.close for row in rows[-slow:]), Decimal(0)) / slow
+    return float(abs(fast_ma - slow_ma) / rows[-1].close)
+
+
+def volume_ratio(rows: List[KLine], params: Dict[str, float], _: Dict[str, float]) -> float:
+    """最新一根成交量相对历史窗口均量的比例；小于1表示相对缩量。"""
+    window = _window(params, 20)
+    if len(rows) <= window:
+        raise ValueError("insufficient rows for volume_ratio")
+    baseline = sum(row.volume for row in rows[-window - 1:-1]) / window
+    return float(rows[-1].volume / baseline) if baseline else 0.0
+
+
 PLUGINS: Dict[str, Plugin] = {
     "sma": Plugin(sma),
     "rate_of_change": Plugin(rate_of_change),
     "normalized_range": Plugin(normalized_range),
+    "price_to_sma": Plugin(price_to_sma),
+    "ma_proximity": Plugin(ma_proximity),
+    "ma_spread": Plugin(ma_spread),
+    "volume_ratio": Plugin(volume_ratio),
 }
 
 
@@ -231,7 +269,9 @@ class AnalysisEngine:
         quality_scores = []
         evidence = []
         for period in periods:
-            envelope = await self.market_data.klines(request.symbol, period, 120)
+            required = max((int(max(item.params.values(), default=0)) for item in request.strategy.indicators
+                            if item.timeframe == period), default=0)
+            envelope = await self.market_data.klines(request.symbol, period, max(120, required + 5))
             datasets[period] = envelope.data
             quality_scores.append(envelope.quality.overall)
             evidence.append({"timeframe": period.value, **envelope.evidence.model_dump(mode="json")})
