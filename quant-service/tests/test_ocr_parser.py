@@ -100,6 +100,34 @@ class TradeScreenshotParserTest(unittest.TestCase):
                          [trade["symbol"] for trade in result["trades"]])
         self.assertEqual("2026-08-06T14:10:47", result["trades"][3]["tradedAt"])
 
+    def test_pc_trade_history_table_parses_all_normal_security_rows(self):
+        headers = [
+            line("成交日期", x=10, y=100), line("成交时间", x=90, y=100),
+            line("证券代码", x=180, y=100), line("证券名称", x=270, y=100),
+            line("操作", x=380, y=100), line("成交数量", x=470, y=100),
+            line("成交均价", x=560, y=100), line("成交金额", x=650, y=100),
+            line("手续费", x=740, y=100), line("印花税", x=820, y=100),
+            line("清算费", x=900, y=100), line("过户费", x=980, y=100),
+        ]
+        rows = [
+            (140, "300759", "康龙化成", "证券买入", "200", "45.280", "9056.00", "5.000", "0", "0", "0.090", "15:00:00"),
+            (180, "688825", "长鑫科技", "证券卖出", "200", "52.930", "10586.00", "5.000", "5.290", "0", "0.110", "13:28:53"),
+            (220, "204001", "GC001", "融资买回", "1190", "0.880", "11900.00", "1.190", "0", "0", "0", "15:00:16"),
+        ]
+        page = list(headers)
+        for y, symbol, name, action, quantity, price, amount, commission, stamp, clearing, transfer, time in rows:
+            values = [(10, "20260807"), (90, time), (180, symbol), (270, name), (380, action),
+                      (470, quantity), (560, price), (650, amount), (740, commission),
+                      (820, stamp), (900, clearing), (980, transfer)]
+            page.extend(line(value, x=x, y=y) for x, value in values)
+        result = TradeScreenshotParser().parse([page])
+        self.assertEqual("TRADE_HISTORY_TABLE", result["documentType"])
+        self.assertEqual(2, len(result["trades"]))
+        self.assertEqual(["BUY", "SELL"], [trade["side"] for trade in result["trades"]])
+        self.assertEqual("2026-08-07T13:28:53", result["trades"][1]["tradedAt"])
+        self.assertEqual("10.400", result["trades"][1]["fee"])
+        self.assertIn("已忽略 1 条非普通证券买卖记录", result["warnings"])
+
 
 class HoldingScreenshotParserTest(unittest.TestCase):
     def test_multiple_holding_rows_are_parsed_without_creating_trades(self):

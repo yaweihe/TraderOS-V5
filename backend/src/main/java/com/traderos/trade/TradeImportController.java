@@ -32,7 +32,7 @@ import java.util.*;
 @RestController
 @RequestMapping("/api/v1/trade-records/imports")
 public class TradeImportController {
-    private static final int OCR_PARSER_VERSION = 5;
+    private static final int OCR_PARSER_VERSION = 6;
     private static final Set<String> ALLOWED_TYPES = Set.of("image/png", "image/jpeg");
     private final RestClient quant;
     private final JdbcClient jdbc;

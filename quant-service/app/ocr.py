@@ -30,6 +30,9 @@ class TradeScreenshotParser:
     REQUIRED_FIELDS = ("side", "price", "quantity", "tradedAt")
 
     def parse(self, pages: Sequence[List[OcrLine]]) -> Dict[str, Any]:
+        history_pages = [page for page in pages if self._classify(page) == "TRADE_HISTORY_TABLE"]
+        if history_pages:
+            return self._parse_history_tables(history_pages, pages)
         groups = self._trade_groups(pages)
         if len(groups) <= 1:
             return self._parse_group(groups[0] if groups else pages)
@@ -47,6 +50,114 @@ class TradeScreenshotParser:
             "fieldConfidence": results[0]["fieldConfidence"] if results else {},
             "warnings": warnings,
         }
+
+    def _parse_history_tables(self, history_pages: Sequence[List[OcrLine]],
+                              all_pages: Sequence[List[OcrLine]]) -> Dict[str, Any]:
+        """解析同花顺 PC 端历史成交宽表，每个证券代码所在行生成一笔普通证券成交。"""
+        trades: List[Dict[str, Any]] = []
+        ignored = 0
+        for lines in history_pages:
+            headers = self._table_headers(lines)
+            symbol_x = headers.get("证券代码")
+            if symbol_x is None:
+                continue
+            symbol_lines = [line for line in lines
+                            if re.fullmatch(r"\d{6}", line.text.replace(" ", ""))
+                            and abs(line.x - symbol_x) < 90]
+            for symbol_line in sorted(symbol_lines, key=lambda item: item.y):
+                row = [line for line in lines if abs(line.y - symbol_line.y) < 18]
+                action_line = self._table_cell(row, headers, "操作")
+                action = action_line.text.replace(" ", "") if action_line else ""
+                if action not in ("证券买入", "证券卖出"):
+                    ignored += 1
+                    continue
+                date_line = self._table_cell(row, headers, "成交日期")
+                time_line = self._table_cell(row, headers, "成交时间")
+                name_line = self._table_cell(row, headers, "证券名称")
+                quantity_line = self._table_cell(row, headers, "成交数量")
+                price_line = self._table_cell(row, headers, "成交均价")
+                amount_line = self._table_cell(row, headers, "成交金额")
+                date = re.sub(r"\D", "", date_line.text) if date_line else ""
+                time_match = re.search(r"(\d{1,2}):(\d{2}):(\d{2})", time_line.text if time_line else "")
+                traded_at = None
+                if len(date) == 8 and time_match:
+                    traded_at = f"{date[:4]}-{date[4:6]}-{date[6:]}T{int(time_match.group(1)):02d}:{time_match.group(2)}:{time_match.group(3)}"
+                price = self._number(price_line)
+                quantity = self._number(quantity_line, integer=True, absolute=True)
+                amount = self._number(amount_line, absolute=True)
+                fee_lines = [self._table_cell(row, headers, label)
+                             for label in ("手续费", "印花税", "过户费", "清算费")]
+                fee_values = [Decimal(value) for value in
+                              (self._number(line, absolute=True) for line in fee_lines) if value is not None]
+                confidence = {
+                    "symbol": symbol_line.confidence, "name": name_line.confidence if name_line else 0.0,
+                    "side": action_line.confidence if action_line else 0.0,
+                    "tradedAt": min(date_line.confidence if date_line else 0.0,
+                                    time_line.confidence if time_line else 0.0),
+                    "price": price_line.confidence if price_line and price else 0.0,
+                    "quantity": quantity_line.confidence if quantity_line and quantity else 0.0,
+                    "amount": amount_line.confidence if amount_line and amount else 0.0,
+                    "fee": min((line.confidence for line in fee_lines if line), default=0.0),
+                }
+                trades.append({
+                    "symbol": symbol_line.text.replace(" ", ""),
+                    "name": name_line.text.strip() if name_line else None,
+                    "side": "BUY" if action == "证券买入" else "SELL",
+                    "tradedAt": traded_at, "price": price, "quantity": quantity,
+                    "amount": amount, "fee": format(sum(fee_values, Decimal("0")), "f"),
+                    "fieldConfidence": confidence,
+                })
+        complete = bool(trades) and all(all(trade.get(field) is not None for field in self.REQUIRED_FIELDS)
+                                        for trade in trades)
+        required_confidences = [trade["fieldConfidence"][field] for trade in trades
+                                for field in self.REQUIRED_FIELDS]
+        overall = round(min(required_confidences), 4) if required_confidences else 0.0
+        auto_save = complete and overall >= 0.85
+        fields = dict(trades[0]) if trades else {}
+        field_confidence = fields.pop("fieldConfidence", {}) if fields else {}
+        for trade in trades:
+            trade.pop("fieldConfidence", None)
+        warnings = []
+        if ignored:
+            warnings.append(f"已忽略 {ignored} 条非普通证券买卖记录")
+        return {
+            "documentType": "TRADE_HISTORY_TABLE",
+            "status": "READY" if auto_save else "NEEDS_CONFIRMATION",
+            "autoSaveEligible": auto_save, "confidence": overall,
+            "pageTypes": [self._classify(page) for page in all_pages],
+            "fields": fields, "trades": trades, "fieldConfidence": field_confidence,
+            "warnings": warnings,
+        }
+
+    @staticmethod
+    def _table_headers(lines: Sequence[OcrLine]) -> Dict[str, float]:
+        labels = ("成交日期", "成交时间", "证券代码", "证券名称", "操作", "成交数量", "成交均价",
+                  "成交金额", "手续费", "印花税", "过户费", "清算费")
+        return {label: line.x for label in labels for line in lines if line.text.strip() == label}
+
+    @staticmethod
+    def _table_cell(row: Sequence[OcrLine], headers: Dict[str, float], label: str) -> Optional[OcrLine]:
+        x = headers.get(label)
+        if x is None:
+            return None
+        candidates = [line for line in row if line.text.strip() != label]
+        return min(candidates, key=lambda line: abs(line.x - x), default=None)
+
+    @staticmethod
+    def _number(line: Optional[OcrLine], integer: bool = False, absolute: bool = False) -> Optional[str]:
+        if not line:
+            return None
+        match = re.search(r"-?\d+(?:\.\d+)?", line.text.replace(",", ""))
+        if not match:
+            return None
+        try:
+            value = Decimal(match.group())
+            value = abs(value) if absolute else value
+            if integer and value != value.to_integral_value():
+                return None
+            return str(int(value)) if integer else format(value, "f")
+        except InvalidOperation:
+            return None
 
     def _parse_group(self, pages: Sequence[List[OcrLine]]) -> Dict[str, Any]:
         lines = [line for page in pages for line in page]
@@ -130,6 +241,8 @@ class TradeScreenshotParser:
     @staticmethod
     def _classify(lines: List[OcrLine]) -> str:
         text = " ".join(line.text for line in lines)
+        if all(word in text for word in ("成交日期", "成交时间", "证券代码", "成交数量", "成交均价")):
+            return "TRADE_HISTORY_TABLE"
         if "交易记录" in text and any(word in text for word in ("建仓", "清仓", "买入", "卖出")):
             return "TRADE_DETAIL"
         if "分时" in text or "五档" in text:
