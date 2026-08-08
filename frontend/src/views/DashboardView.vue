@@ -272,16 +272,35 @@ function resetReviewSections() {
   timingExpanded.value = false
 }
 
-function visiblePairs(items: any[] = [], expanded: boolean, collapseThreshold: number) {
-  const sorted = [...items].sort((left, right) =>
-    Math.max(Date.parse(right.buyTime), Date.parse(right.sellTime))
-      - Math.max(Date.parse(left.buyTime), Date.parse(left.sellTime)))
-  return items.length > collapseThreshold && !expanded ? sorted.slice(0, 5) : sorted
+function itemTime(item: any, fields: string[]) {
+  return Math.max(...fields.map(field => Date.parse(item[field]) || 0))
 }
 
-function visibleTiming(items: any[] = []) {
-  const sorted = [...items].sort((left, right) => Date.parse(right.tradedAt) - Date.parse(left.tradedAt))
-  return items.length > 5 && !timingExpanded.value ? sorted.slice(0, 5) : sorted
+function groupedBySymbol(items: any[] = [], timeFields: string[]) {
+  const groups = new Map<string, any[]>()
+  for (const item of items) {
+    const key = item.symbol || item.name
+    groups.set(key, [...(groups.get(key) || []), item])
+  }
+  return [...groups.entries()].map(([symbol, rows]) => ({
+    symbol,
+    name: rows[0]?.name || symbol,
+    latestAt: Math.max(...rows.map(row => itemTime(row, timeFields))),
+    items: rows.sort((left, right) => itemTime(right, timeFields) - itemTime(left, timeFields)),
+  })).sort((left, right) => right.latestAt - left.latestAt)
+}
+
+function visibleGroups(items: any[] = [], timeFields: string[], expanded = true, collapseThreshold = 0) {
+  const groups = groupedBySymbol(items, timeFields)
+  if (expanded || items.length <= collapseThreshold) return groups
+  const visible = []
+  let visibleCount = 0
+  for (const group of groups) {
+    if (visibleCount >= 5) break
+    visible.push(group)
+    visibleCount += group.items.length
+  }
+  return visible
 }
 
 function reviewLabel(value: string) {
@@ -426,8 +445,8 @@ onMounted(async () => {
           <article class="form-card"><h3>新建交易计划 · {{ stockLabel(planStockId) }}</h3><el-select v-model="planStockId" filterable remote reserve-keyword :remote-method="searchPlanStocks" placeholder="按代码或名称搜索全部股票"><el-option v-for="stock in planStockOptions" :key="stock.id" :label="`${stock.name}（${stock.symbol}）`" :value="stock.id"/></el-select><el-select v-model="planForm.tradeType"><el-option label="波段" value="SWING"/><el-option label="趋势" value="TREND"/><el-option label="低吸" value="PULLBACK"/></el-select><el-input v-model="planForm.thesis" type="textarea" :rows="3" placeholder="交易逻辑"/><el-input v-model="planForm.targetPrice" placeholder="目标价格（可选）"/><el-input v-model="planForm.stopPrice" placeholder="止损价格"/><el-input-number v-model="planForm.plannedPositionPct" :min="0.01" :max="100"/><el-button type="primary" @click="createPlan">保存计划</el-button></article>
           <article class="form-card"><h3>手工成交记录 · {{ stockLabel(recordStockId) }}</h3><el-select v-model="recordStockId" filterable remote reserve-keyword :remote-method="searchRecordStocks" placeholder="按代码或名称搜索全部股票"><el-option v-for="stock in recordStockOptions" :key="stock.id" :label="`${stock.name}（${stock.symbol}）`" :value="stock.id"/></el-select><el-radio-group v-model="recordForm.side"><el-radio-button value="BUY">买入</el-radio-button><el-radio-button value="SELL">卖出</el-radio-button></el-radio-group><el-input v-model="recordForm.price" placeholder="成交价格"/><el-input v-model="recordForm.quantity" placeholder="成交数量"/><el-input-number v-model="recordForm.fee" :min="0"/><el-input v-model="recordForm.note" placeholder="备注（可选）"/><el-button type="primary" @click="createRecord">保存成交</el-button></article>
         </section>
-        <section class="history-card"><h3>交易计划</h3><p v-if="!plans.length" class="empty">暂无计划</p><div v-for="item in plans" :key="item.id" class="history-row"><span>{{ item.name }} · {{ item.tradeType }}<small>{{ item.thesis }}</small></span><b>止损 {{ item.stopPrice }}</b><time>仓位 {{ item.plannedPositionPct }}%</time></div></section>
-        <section class="history-card"><h3>成交记录</h3><p v-if="!records.length" class="empty">暂无成交</p><div v-for="item in records" :key="item.id" class="history-row"><span>{{ item.name }} <small>{{ item.side }}</small></span><b>{{ item.price }} × {{ item.quantity }}</b><time>{{ item.tradedAt }}</time></div></section>
+        <section class="history-card"><h3>交易计划</h3><p v-if="!plans.length" class="empty">暂无计划</p><div v-for="group in groupedBySymbol(plans, ['createdAt'])" :key="group.symbol" class="symbol-group"><h4>{{ group.name }} <small>{{ group.symbol }} · {{ group.items.length }} 个计划</small></h4><div v-for="item in group.items" :key="item.id" class="history-row"><span>{{ item.tradeType }}<small>{{ item.thesis }}</small></span><b>止损 {{ item.stopPrice }}</b><time>仓位 {{ item.plannedPositionPct }}%</time></div></div></section>
+        <section class="history-card"><h3>成交记录</h3><p v-if="!records.length" class="empty">暂无成交</p><div v-for="group in groupedBySymbol(records, ['tradedAt'])" :key="group.symbol" class="symbol-group"><h4>{{ group.name }} <small>{{ group.symbol }} · {{ group.items.length }} 笔成交</small></h4><div v-for="item in group.items" :key="item.id" class="history-row"><span>{{ item.side === 'BUY' ? '买入' : '卖出' }}</span><b>{{ item.price }} × {{ item.quantity }}</b><time>{{ item.tradedAt }}</time></div></div></section>
       </template>
 
       <template v-else>
@@ -448,9 +467,9 @@ onMounted(async () => {
             <article><label>{{ reviewScoreTitle() }}</label><strong>{{ dailyReview.result.operationScore?.total ?? '—' }}</strong><small>{{ dailyReview.result.operationScore?.grade ?? '暂无评分' }}</small></article>
           </section>
           <section class="history-card"><h3>复盘摘要</h3><p>{{ dailyReview.result.summary }}</p></section>
-          <section class="history-card"><div class="review-section-title"><h3>区间内成交配对</h3><el-button v-if="dailyReview.result.tradePairs?.length > 10" text @click="tradePairsExpanded = !tradePairsExpanded">{{ tradePairsExpanded ? '收起' : `展开全部（${dailyReview.result.tradePairs.length}）` }}⌄</el-button></div><p v-if="!dailyReview.result.tradePairs?.length" class="empty">没有可配对的区间买卖</p><div v-for="(pair, index) in visiblePairs(dailyReview.result.tradePairs, tradePairsExpanded, 10)" :key="`${pair.symbol}-${index}`" class="history-row"><span>{{ pair.name }} · {{ reviewLabel(pair.type) }}<small>{{ pairTimeline(pair) }}</small></span><b>{{ pair.quantity }} 股 · 净盈亏 {{ pair.netProfit }}</b><time>{{ reviewLabel(pair.result) }} · 费用 {{ pair.allocatedFee }}</time></div></section>
-          <section class="history-card"><div class="review-section-title"><h3>跨日成交配对</h3><el-button v-if="dailyReview.result.crossDayPairs?.length > 10" text @click="crossDayPairsExpanded = !crossDayPairsExpanded">{{ crossDayPairsExpanded ? '收起' : `展开全部（${dailyReview.result.crossDayPairs.length}）` }}⌄</el-button></div><p v-if="!dailyReview.result.crossDayPairs?.length" class="empty">没有可匹配历史成本的跨日卖出</p><div v-for="(pair, index) in visiblePairs(dailyReview.result.crossDayPairs, crossDayPairsExpanded, 10)" :key="`cross-${pair.symbol}-${index}`" class="history-row"><span>{{ pair.name }} · 隔日交易<small>{{ pair.buyTime }} 买入 → {{ pair.sellTime }} 卖出</small></span><b>{{ pair.quantity }} 股 · 净盈亏 {{ pair.netProfit }}</b><time>持有 {{ pair.holdingDays }} 天 · {{ reviewLabel(pair.result) }}</time></div></section>
-          <section class="history-card"><div class="review-section-title"><h3>买卖点与行为分析</h3><el-button v-if="dailyReview.result.timingAnalysis?.length > 5" text @click="timingExpanded = !timingExpanded">{{ timingExpanded ? '收起' : `展开全部（${dailyReview.result.timingAnalysis.length}）` }}⌄</el-button></div><p v-if="!dailyReview.result.timingAnalysis?.length" class="empty">暂无成交分析</p><div v-for="(item, index) in visibleTiming(dailyReview.result.timingAnalysis)" :key="`${item.symbol}-${item.tradedAt}-${index}`" class="history-row"><span>{{ item.name }} · {{ item.side === 'BUY' ? '买入' : '卖出' }}<small>{{ item.tradedAt }} · {{ item.price }}</small></span><b>{{ reviewLabel(item.label) }}</b><time>{{ item.rangePosition == null ? '缺少同日分钟行情' : `日内位置 ${item.rangePosition}` }}</time></div></section>
+          <section class="history-card"><div class="review-section-title"><h3>区间内成交配对</h3><el-button v-if="dailyReview.result.tradePairs?.length > 10" text @click="tradePairsExpanded = !tradePairsExpanded">{{ tradePairsExpanded ? '收起' : `展开全部（${dailyReview.result.tradePairs.length}）` }}⌄</el-button></div><p v-if="!dailyReview.result.tradePairs?.length" class="empty">没有可配对的区间买卖</p><div v-for="group in visibleGroups(dailyReview.result.tradePairs, ['buyTime', 'sellTime'], tradePairsExpanded, 10)" :key="group.symbol" class="symbol-group"><h4>{{ group.name }} <small>{{ group.symbol }} · {{ group.items.length }} 组配对</small></h4><div v-for="(pair, index) in group.items" :key="`${group.symbol}-${index}`" class="history-row"><span>{{ reviewLabel(pair.type) }}<small>{{ pairTimeline(pair) }}</small></span><b>{{ pair.quantity }} 股 · 净盈亏 {{ pair.netProfit }}</b><time>{{ reviewLabel(pair.result) }} · 费用 {{ pair.allocatedFee }}</time></div></div></section>
+          <section class="history-card"><div class="review-section-title"><h3>跨日成交配对</h3><el-button v-if="dailyReview.result.crossDayPairs?.length > 10" text @click="crossDayPairsExpanded = !crossDayPairsExpanded">{{ crossDayPairsExpanded ? '收起' : `展开全部（${dailyReview.result.crossDayPairs.length}）` }}⌄</el-button></div><p v-if="!dailyReview.result.crossDayPairs?.length" class="empty">没有可匹配历史成本的跨日卖出</p><div v-for="group in visibleGroups(dailyReview.result.crossDayPairs, ['buyTime', 'sellTime'], crossDayPairsExpanded, 10)" :key="group.symbol" class="symbol-group"><h4>{{ group.name }} <small>{{ group.symbol }} · {{ group.items.length }} 组配对</small></h4><div v-for="(pair, index) in group.items" :key="`cross-${group.symbol}-${index}`" class="history-row"><span>隔日交易<small>{{ pair.buyTime }} 买入 → {{ pair.sellTime }} 卖出</small></span><b>{{ pair.quantity }} 股 · 净盈亏 {{ pair.netProfit }}</b><time>持有 {{ pair.holdingDays }} 天 · {{ reviewLabel(pair.result) }}</time></div></div></section>
+          <section class="history-card"><div class="review-section-title"><h3>买卖点与行为分析</h3><el-button v-if="dailyReview.result.timingAnalysis?.length > 5" text @click="timingExpanded = !timingExpanded">{{ timingExpanded ? '收起' : `展开全部（${dailyReview.result.timingAnalysis.length}）` }}⌄</el-button></div><p v-if="!dailyReview.result.timingAnalysis?.length" class="empty">暂无成交分析</p><div v-for="group in visibleGroups(dailyReview.result.timingAnalysis, ['tradedAt'], timingExpanded, 5)" :key="group.symbol" class="symbol-group"><h4>{{ group.name }} <small>{{ group.symbol }} · {{ group.items.length }} 笔成交</small></h4><div v-for="(item, index) in group.items" :key="`${group.symbol}-${item.tradedAt}-${index}`" class="history-row"><span>{{ item.side === 'BUY' ? '买入' : '卖出' }}<small>{{ item.tradedAt }} · {{ item.price }}</small></span><b>{{ reviewLabel(item.label) }}</b><time>{{ item.rangePosition == null ? '缺少同日分钟行情' : `日内位置 ${item.rangePosition}` }}</time></div></div></section>
           <section v-if="dailyReview.result.operationScore" class="history-card"><h3>评分构成</h3><div class="score-breakdown"><span>盈亏结果 {{ dailyReview.result.operationScore.profitability }}/30</span><span>T 执行 {{ dailyReview.result.operationScore.tExecution }}/30</span><span>买卖点 {{ dailyReview.result.operationScore.timing }}/25</span><span>计划纪律 {{ dailyReview.result.operationScore.discipline }}/15</span></div><p>{{ dailyReview.result.operationScore.explanation }}</p></section>
           <section class="history-card"><h3>发现与归因</h3><div v-for="item in dailyReview.result.findings" :key="item.category + item.message" class="history-row"><span>{{ item.category }}<small>{{ item.factRefs.join(' · ') }}</small></span><b>{{ item.message }}</b><time>{{ item.level }}</time></div></section>
           <section class="history-card"><h3>下一步改进</h3><p v-for="action in dailyReview.result.actions" :key="action">• {{ action }}</p></section>
