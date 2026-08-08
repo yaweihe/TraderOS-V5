@@ -12,7 +12,11 @@ type QuoteEnvelope = {
 }
 
 const stocks = ref<Stock[]>([])
+const planStockOptions = ref<Stock[]>([])
+const recordStockOptions = ref<Stock[]>([])
 const selected = ref<Stock>()
+const planStockId = ref<number>()
+const recordStockId = ref<number>()
 const quote = ref<QuoteEnvelope>()
 const loading = ref(false)
 const chartEl = ref<HTMLDivElement>()
@@ -43,6 +47,9 @@ function logout() {
 
 async function loadStock(stock: Stock) {
   selected.value = stock
+  // 左侧自选只提供默认值；用户仍可在计划或成交表单中改选任意主数据标的。
+  planStockId.value = stock.id
+  recordStockId.value = stock.id
   loading.value = true
   try {
     const [quoteResponse, lineResponse] = await Promise.all([
@@ -63,6 +70,21 @@ async function loadStock(stock: Stock) {
   } finally {
     loading.value = false
   }
+}
+
+async function searchPlanStocks(keyword: string) {
+  planStockOptions.value = (await api.get('/stocks', { params: { keyword } })).data.data
+}
+
+async function searchRecordStocks(keyword: string) {
+  recordStockOptions.value = (await api.get('/stocks', { params: { keyword } })).data.data
+}
+
+function stockLabel(stockId?: number) {
+  const stock = planStockOptions.value.find(item => item.id === stockId)
+    || recordStockOptions.value.find(item => item.id === stockId)
+    || stocks.value.find(item => item.id === stockId)
+  return stock ? `${stock.name}（${stock.symbol}）` : '请选择标的'
 }
 
 async function runAnalysis() {
@@ -88,17 +110,17 @@ async function loadTrades() {
 }
 
 async function createPlan() {
-  if (!selected.value || !planForm.thesis || !planForm.stopPrice) return ElMessage.warning('请填写交易逻辑和止损价格')
-  await api.post('/trade-plans', { stockId: selected.value.id, analysisResultId: null, ...planForm })
+  if (!planStockId.value || !planForm.thesis || !planForm.stopPrice) return ElMessage.warning('请选择标的并填写交易逻辑和止损价格')
+  await api.post('/trade-plans', { stockId: planStockId.value, analysisResultId: null, ...planForm })
   planForm.thesis = ''; planForm.targetPrice = ''; planForm.stopPrice = ''
   await loadTrades(); ElMessage.success('交易计划已创建')
 }
 
 async function createRecord() {
   // 手工录入与 OCR 导入共享同一成交模型，便于统一统计和每日复盘。
-  if (!selected.value || !recordForm.price || !recordForm.quantity) return ElMessage.warning('请填写成交价格和数量')
+  if (!recordStockId.value || !recordForm.price || !recordForm.quantity) return ElMessage.warning('请选择标的并填写成交价格和数量')
   await api.post('/trade-records', {
-    stockId: selected.value.id, tradePlanId: null, ...recordForm,
+    stockId: recordStockId.value, tradePlanId: null, ...recordForm,
     tradedAt: new Date().toISOString().slice(0, 19),
   })
   recordForm.price = ''; recordForm.quantity = ''; recordForm.note = ''
@@ -180,6 +202,7 @@ async function loadDailyReview(date: string) {
 onMounted(async () => {
   const response = await api.get('/watchlist')
   stocks.value = response.data.data
+  await Promise.all([searchPlanStocks(''), searchRecordStocks('')])
   if (stocks.value.length) await loadStock(stocks.value[0])
   analysisHistory.value = (await api.get('/analyses')).data.data
   await Promise.all([loadTrades(), loadHoldingSnapshots(), api.get('/reviews/daily/history').then(response => { reviewHistory.value = response.data.data })])
@@ -295,8 +318,8 @@ onMounted(async () => {
           </details>
         </section>
         <section class="trade-grid">
-          <article class="form-card"><h3>新建交易计划 · {{ selected?.name }}</h3><el-select v-model="planForm.tradeType"><el-option label="波段" value="SWING"/><el-option label="趋势" value="TREND"/><el-option label="低吸" value="PULLBACK"/></el-select><el-input v-model="planForm.thesis" type="textarea" :rows="3" placeholder="交易逻辑"/><el-input v-model="planForm.targetPrice" placeholder="目标价格（可选）"/><el-input v-model="planForm.stopPrice" placeholder="止损价格"/><el-input-number v-model="planForm.plannedPositionPct" :min="0.01" :max="100"/><el-button type="primary" @click="createPlan">保存计划</el-button></article>
-          <article class="form-card"><h3>手工成交记录 · {{ selected?.name }}</h3><el-radio-group v-model="recordForm.side"><el-radio-button value="BUY">买入</el-radio-button><el-radio-button value="SELL">卖出</el-radio-button></el-radio-group><el-input v-model="recordForm.price" placeholder="成交价格"/><el-input v-model="recordForm.quantity" placeholder="成交数量"/><el-input-number v-model="recordForm.fee" :min="0"/><el-input v-model="recordForm.note" placeholder="备注（可选）"/><el-button type="primary" @click="createRecord">保存成交</el-button></article>
+          <article class="form-card"><h3>新建交易计划 · {{ stockLabel(planStockId) }}</h3><el-select v-model="planStockId" filterable remote reserve-keyword :remote-method="searchPlanStocks" placeholder="按代码或名称搜索全部股票"><el-option v-for="stock in planStockOptions" :key="stock.id" :label="`${stock.name}（${stock.symbol}）`" :value="stock.id"/></el-select><el-select v-model="planForm.tradeType"><el-option label="波段" value="SWING"/><el-option label="趋势" value="TREND"/><el-option label="低吸" value="PULLBACK"/></el-select><el-input v-model="planForm.thesis" type="textarea" :rows="3" placeholder="交易逻辑"/><el-input v-model="planForm.targetPrice" placeholder="目标价格（可选）"/><el-input v-model="planForm.stopPrice" placeholder="止损价格"/><el-input-number v-model="planForm.plannedPositionPct" :min="0.01" :max="100"/><el-button type="primary" @click="createPlan">保存计划</el-button></article>
+          <article class="form-card"><h3>手工成交记录 · {{ stockLabel(recordStockId) }}</h3><el-select v-model="recordStockId" filterable remote reserve-keyword :remote-method="searchRecordStocks" placeholder="按代码或名称搜索全部股票"><el-option v-for="stock in recordStockOptions" :key="stock.id" :label="`${stock.name}（${stock.symbol}）`" :value="stock.id"/></el-select><el-radio-group v-model="recordForm.side"><el-radio-button value="BUY">买入</el-radio-button><el-radio-button value="SELL">卖出</el-radio-button></el-radio-group><el-input v-model="recordForm.price" placeholder="成交价格"/><el-input v-model="recordForm.quantity" placeholder="成交数量"/><el-input-number v-model="recordForm.fee" :min="0"/><el-input v-model="recordForm.note" placeholder="备注（可选）"/><el-button type="primary" @click="createRecord">保存成交</el-button></article>
         </section>
         <section class="history-card"><h3>交易计划</h3><p v-if="!plans.length" class="empty">暂无计划</p><div v-for="item in plans" :key="item.id" class="history-row"><span>{{ item.name }} · {{ item.tradeType }}<small>{{ item.thesis }}</small></span><b>止损 {{ item.stopPrice }}</b><time>仓位 {{ item.plannedPositionPct }}%</time></div></section>
         <section class="history-card"><h3>成交记录</h3><p v-if="!records.length" class="empty">暂无成交</p><div v-for="item in records" :key="item.id" class="history-row"><span>{{ item.name }} <small>{{ item.side }}</small></span><b>{{ item.price }} × {{ item.quantity }}</b><time>{{ item.tradedAt }}</time></div></section>
