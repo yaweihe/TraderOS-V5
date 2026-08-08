@@ -60,6 +60,7 @@ class HoldingScreenshotParserTest(unittest.TestCase):
             line("当前价", x=640, y=100), line("浮动盈亏", x=740, y=100),
             line("盈亏比例(%)", x=840, y=100), line("最新市值", x=940, y=100),
             line("仓位占比(%)", x=1040, y=100),
+            line("持股天数", x=1140, y=100),
         ]
         rows = [
             line("002281", x=40, y=140), line("光迅科技", x=140, y=140),
@@ -67,12 +68,14 @@ class HoldingScreenshotParserTest(unittest.TestCase):
             line("193.067", x=540, y=140), line("193.040", x=640, y=140),
             line("-5.390", x=740, y=140), line("-0.01", x=840, y=140),
             line("38608.00", x=940, y=140), line("10.16", x=1040, y=140),
+            line("1", x=1140, y=140),
         ]
         result = HoldingScreenshotParser().parse([headers + rows])
         self.assertEqual("HOLDING_SNAPSHOT", result["documentType"])
         self.assertTrue(result["autoSaveEligible"])
         self.assertEqual(1, len(result["fields"]["positions"]))
         self.assertEqual("002281", result["fields"]["positions"][0]["symbol"])
+        self.assertEqual("1", result["fields"]["positions"][0]["holdingDays"])
         self.assertIn("逐笔成交时间和手续费", result["warnings"][0])
 
 

@@ -19,6 +19,8 @@ import org.springframework.web.server.ResponseStatusException;
 
 import java.math.BigDecimal;
 import java.security.MessageDigest;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Objects;
@@ -59,11 +61,24 @@ public class HoldingSnapshotController {
         if (!recognized.path("autoSaveEligible").asBoolean() || !positions.isArray() || positions.isEmpty())
             throw new ResponseStatusException(HttpStatus.UNPROCESSABLE_ENTITY, "holding fields need confirmation");
 
-        long snapshotId = insertSnapshot(user.id(), fileHash);
-        positions.forEach(position -> insertItem(snapshotId, position));
+        LocalDateTime capturedAt = LocalDateTime.now();
+        long snapshotId = insertSnapshot(user.id(), fileHash, capturedAt);
+        positions.forEach(position -> insertItem(snapshotId, capturedAt.toLocalDate(), position));
         List<String> warnings = List.of("持仓快照已保存；逐笔成交时间和手续费仍需手工补充或上传成交明细");
         return ApiResponse.ok(new SnapshotResult(snapshotId, "SAVED",
                 recognized.path("confidence").decimalValue(), positions.size(), warnings));
+    }
+
+    /** 按上传时间倒序返回当前用户的快照及持仓明细。 */
+    @GetMapping
+    public ApiResponse<List<SnapshotView>> snapshots(@AuthenticationPrincipal UserPrincipal user,
+                                                      @RequestParam(defaultValue = "20") int limit) {
+        int safeLimit = Math.max(1, Math.min(limit, 100));
+        List<SnapshotHeader> headers = jdbc.sql("select id,captured_at from holding_snapshots " +
+                        "where user_id=:userId order by captured_at desc limit :limit")
+                .param("userId", user.id()).param("limit", safeLimit).query(SnapshotHeader.class).list();
+        return ApiResponse.ok(headers.stream().map(header -> new SnapshotView(
+                header.id(), header.capturedAt(), items(header.id()))).toList());
     }
 
     private JsonNode recognize(MultipartFile file) {
@@ -85,17 +100,20 @@ public class HoldingSnapshotController {
         }
     }
 
-    private long insertSnapshot(long userId, String fileHash) {
+    private long insertSnapshot(long userId, String fileHash, LocalDateTime capturedAt) {
         var keyHolder = new GeneratedKeyHolder();
-        jdbc.sql("insert into holding_snapshots(user_id,source,file_hash) values (:userId,'SCREENSHOT_OCR',:hash)")
-                .param("userId", userId).param("hash", fileHash).update(keyHolder, "id");
+        jdbc.sql("insert into holding_snapshots(user_id,source,file_hash,captured_at) values (:userId,'SCREENSHOT_OCR',:hash,:capturedAt)")
+                .param("userId", userId).param("hash", fileHash).param("capturedAt", capturedAt).update(keyHolder, "id");
         return Objects.requireNonNull(keyHolder.getKey()).longValue();
     }
 
-    private void insertItem(long snapshotId, JsonNode item) {
+    private void insertItem(long snapshotId, LocalDate capturedDate, JsonNode item) {
+        Integer holdingDays = nullableInteger(item, "holdingDays");
+        LocalDate estimatedEntryDate = holdingDays == null || holdingDays < 1
+                ? null : capturedDate.minusDays(holdingDays - 1L);
         jdbc.sql("insert into holding_snapshot_items(snapshot_id,symbol,name,quantity,available_quantity,frozen_quantity," +
-                        "cost_price,current_price,market_value,profit_loss,profit_loss_pct,position_pct) " +
-                        "values (:snapshotId,:symbol,:name,:quantity,:available,:frozen,:cost,:current,:marketValue,:profitLoss,:profitLossPct,:positionPct)")
+                        "cost_price,current_price,market_value,profit_loss,profit_loss_pct,position_pct,holding_days,estimated_entry_date) " +
+                        "values (:snapshotId,:symbol,:name,:quantity,:available,:frozen,:cost,:current,:marketValue,:profitLoss,:profitLossPct,:positionPct,:holdingDays,:entryDate)")
                 .param("snapshotId", snapshotId).param("symbol", item.path("symbol").asText())
                 .param("name", item.path("name").asText()).param("quantity", decimal(item, "quantity"))
                 .param("available", nullableDecimal(item, "availableQuantity"))
@@ -104,7 +122,15 @@ public class HoldingSnapshotController {
                 .param("marketValue", decimal(item, "marketValue"))
                 .param("profitLoss", nullableDecimal(item, "profitLoss"))
                 .param("profitLossPct", nullableDecimal(item, "profitLossPct"))
-                .param("positionPct", nullableDecimal(item, "positionPct")).update();
+                .param("positionPct", nullableDecimal(item, "positionPct"))
+                .param("holdingDays", holdingDays).param("entryDate", estimatedEntryDate).update();
+    }
+
+    private List<HoldingItemView> items(long snapshotId) {
+        return jdbc.sql("select symbol,name,quantity,available_quantity,cost_price,current_price,market_value," +
+                        "profit_loss,profit_loss_pct,position_pct,holding_days,estimated_entry_date " +
+                        "from holding_snapshot_items where snapshot_id=:id order by market_value desc")
+                .param("id", snapshotId).query(HoldingItemView.class).list();
     }
 
     private int itemCount(long snapshotId) {
@@ -119,6 +145,11 @@ public class HoldingSnapshotController {
     private static BigDecimal nullableDecimal(JsonNode item, String field) {
         String value = item.path(field).asText(null);
         return value == null ? null : new BigDecimal(value);
+    }
+
+    private static Integer nullableInteger(JsonNode item, String field) {
+        String value = item.path(field).asText(null);
+        return value == null ? null : Integer.valueOf(value);
     }
 
     private static void validate(MultipartFile file) {
@@ -138,4 +169,10 @@ public class HoldingSnapshotController {
 
     public record SnapshotResult(long snapshotId, String status, BigDecimal confidence, int positionCount,
                                  List<String> warnings) {}
+    private record SnapshotHeader(long id, LocalDateTime capturedAt) {}
+    public record SnapshotView(long id, LocalDateTime capturedAt, List<HoldingItemView> positions) {}
+    public record HoldingItemView(String symbol, String name, BigDecimal quantity, BigDecimal availableQuantity,
+                                  BigDecimal costPrice, BigDecimal currentPrice, BigDecimal marketValue,
+                                  BigDecimal profitLoss, BigDecimal profitLossPct, BigDecimal positionPct,
+                                  Integer holdingDays, LocalDate estimatedEntryDate) {}
 }

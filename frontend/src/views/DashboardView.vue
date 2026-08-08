@@ -30,6 +30,7 @@ const importing = ref(false)
 const holdingFiles = ref<any[]>([])
 const holdingImportResult = ref<any>()
 const holdingImporting = ref(false)
+const holdingSnapshots = ref<any[]>([])
 
 function logout() {
   localStorage.removeItem('accessToken')
@@ -144,6 +145,7 @@ async function importHoldingSnapshot() {
     const response = await api.post('/holding-snapshots/imports', form)
     holdingImportResult.value = response.data.data
     holdingFiles.value = []
+    await loadHoldingSnapshots()
     if (holdingImportResult.value.status === 'DUPLICATE') ElMessage.info('这张持仓截图已经导入过')
     else ElMessage.success(`持仓快照已保存，共识别 ${holdingImportResult.value.positionCount} 项持仓`)
   } catch (error: any) {
@@ -152,12 +154,16 @@ async function importHoldingSnapshot() {
   } finally { holdingImporting.value = false }
 }
 
+async function loadHoldingSnapshots() {
+  holdingSnapshots.value = (await api.get('/holding-snapshots')).data.data
+}
+
 onMounted(async () => {
   const response = await api.get('/watchlist')
   stocks.value = response.data.data
   if (stocks.value.length) await loadStock(stocks.value[0])
   analysisHistory.value = (await api.get('/analyses')).data.data
-  await loadTrades()
+  await Promise.all([loadTrades(), loadHoldingSnapshots()])
 })
 </script>
 
@@ -246,6 +252,28 @@ onMounted(async () => {
           </div>
         </section>
         <section class="trade-stats"><article><small>成交笔数</small><strong>{{ stats.tradeCount }}</strong></article><article><small>买入成交金额</small><strong>{{ stats.buyAmount }}</strong></article><article><small>卖出成交金额</small><strong>{{ stats.sellAmount }}</strong></article><article><small>交易手续费合计</small><strong>{{ stats.totalFee }}</strong></article></section>
+        <section class="history-card">
+          <h3>持仓快照历史</h3>
+          <p v-if="!holdingSnapshots.length" class="empty">暂无持仓快照</p>
+          <details v-for="snapshot in holdingSnapshots" :key="snapshot.id">
+            <summary>{{ snapshot.capturedAt }} · {{ snapshot.positions.length }} 项持仓</summary>
+            <el-table :data="snapshot.positions" size="small">
+              <el-table-column prop="symbol" label="代码" width="90"/>
+              <el-table-column prop="name" label="名称" min-width="110"/>
+              <el-table-column prop="quantity" label="持仓"/>
+              <el-table-column prop="costPrice" label="成本价"/>
+              <el-table-column prop="currentPrice" label="当前价"/>
+              <el-table-column prop="marketValue" label="市值"/>
+              <el-table-column prop="profitLoss" label="浮动盈亏"/>
+              <el-table-column prop="holdingDays" label="持股天数">
+                <template #default="scope">{{ scope.row.holdingDays ?? '待补充' }}</template>
+              </el-table-column>
+              <el-table-column prop="estimatedEntryDate" label="估算建仓日期" min-width="120">
+                <template #default="scope">{{ scope.row.estimatedEntryDate ?? '待补充' }}</template>
+              </el-table-column>
+            </el-table>
+          </details>
+        </section>
         <section class="trade-grid">
           <article class="form-card"><h3>新建交易计划 · {{ selected?.name }}</h3><el-select v-model="planForm.tradeType"><el-option label="波段" value="SWING"/><el-option label="趋势" value="TREND"/><el-option label="低吸" value="PULLBACK"/></el-select><el-input v-model="planForm.thesis" type="textarea" :rows="3" placeholder="交易逻辑"/><el-input v-model="planForm.targetPrice" placeholder="目标价格（可选）"/><el-input v-model="planForm.stopPrice" placeholder="止损价格"/><el-input-number v-model="planForm.plannedPositionPct" :min="0.01" :max="100"/><el-button type="primary" @click="createPlan">保存计划</el-button></article>
           <article class="form-card"><h3>手工成交记录 · {{ selected?.name }}</h3><el-radio-group v-model="recordForm.side"><el-radio-button value="BUY">买入</el-radio-button><el-radio-button value="SELL">卖出</el-radio-button></el-radio-group><el-input v-model="recordForm.price" placeholder="成交价格"/><el-input v-model="recordForm.quantity" placeholder="成交数量"/><el-input-number v-model="recordForm.fee" :min="0"/><el-input v-model="recordForm.note" placeholder="备注（可选）"/><el-button type="primary" @click="createRecord">保存成交</el-button></article>

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import re
+import cv2
+import numpy as np
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -184,6 +186,7 @@ class HoldingScreenshotParser:
         "availableQuantity": "可用数量", "frozenQuantity": "冻结数量",
         "costPrice": "参考成本价", "currentPrice": "当前价", "profitLoss": "浮动盈亏",
         "profitLossPct": "盈亏比例", "marketValue": "最新市值", "positionPct": "仓位占比",
+        "holdingDays": "持股天数",
     }
     REQUIRED = ("symbol", "name", "quantity", "costPrice", "currentPrice", "marketValue")
 
@@ -267,8 +270,41 @@ class ScreenshotOcrService:
                     x=min(point[0] for point in box),
                     y=min(point[1] for point in box),
                 ))
+            self._enrich_holding_days(image, page)
             pages.append(page)
         normalized = " ".join(line.text.replace(" ", "") for page in pages for line in page)
         if all(label in normalized for label in ("证券代码", "证券名称", "持仓数量", "参考成本价")):
             return self.holding_parser.parse(pages)
         return self.parser.parse(pages)
+
+    def _enrich_holding_days(self, image: bytes, lines: List[OcrLine]) -> None:
+        """局部识别宽表最右侧的小字号持股天数，补足整图 OCR 容易漏掉的单数字。"""
+        header = next((line for line in lines if "持股天数" in line.text.replace(" ", "")), None)
+        if header is None:
+            return
+        matrix = cv2.imdecode(np.frombuffer(image, np.uint8), cv2.IMREAD_COLOR)
+        if matrix is None:
+            return
+        height, width = matrix.shape[:2]
+        code_lines = [line for line in lines if line.y > header.y and re.fullmatch(r"\d{6}", line.text.strip())]
+        for code_line in code_lines:
+            already_found = any(line.x >= header.x - 30 and abs(line.y - code_line.y) < 18
+                                and re.fullmatch(r"\d+", line.text.strip()) for line in lines)
+            if already_found:
+                continue
+            best: Tuple[Optional[str], float] = (None, 0.0)
+            # 单数字受表格线和右边界影响较大，用少量紧裁剪组合直接调用识别器。
+            for x_offset, y_top, y_bottom in ((35, -7, 20), (40, -5, 17), (20, -5, 20), (0, -5, 20)):
+                top = max(0, int(code_line.y) + y_top)
+                bottom = min(height, int(code_line.y) + y_bottom)
+                left = max(0, int(header.x) + x_offset)
+                crop = matrix[top:bottom, left:width]
+                gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+                binary = cv2.cvtColor(cv2.threshold(gray, 220, 255, cv2.THRESH_BINARY)[1], cv2.COLOR_GRAY2BGR)
+                recognized, _ = self.engine.text_rec([binary])
+                text, confidence = recognized[0] if recognized else ("", 0.0)
+                match = re.search(r"\d+", text)
+                if match and float(confidence) > best[1]:
+                    best = (match.group(), float(confidence))
+            if best[0] is not None and best[1] >= 0.40:
+                lines.append(OcrLine(best[0], best[1], header.x, code_line.y))
