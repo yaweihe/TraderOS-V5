@@ -105,7 +105,15 @@ public class TradeImportController {
         List<Long> recordIds = new ArrayList<>();
         for (int index = 0; index < request.trades().size(); index++) {
             ConfirmRequest trade = request.trades().get(index);
-            long stockId = resolveOrCreateConfirmedStock(trade.symbol(), trade.name());
+            long stockId;
+            try {
+                stockId = resolveOrCreateConfirmedStock(trade.symbol(), trade.name());
+            } catch (ResponseStatusException exception) {
+                if (exception.getStatusCode().value() == HttpStatus.UNPROCESSABLE_ENTITY.value())
+                    throw new ResponseStatusException(HttpStatus.UNPROCESSABLE_ENTITY,
+                            "invalid stock identity at row " + (index + 1), exception);
+                throw exception;
+            }
             long recordId = insertRecord(user.id(), stockId, mapper.valueToTree(trade), "截图 OCR 人工确认");
             linkRecord(importId, recordId, index);
             recordIds.add(recordId);
@@ -241,7 +249,7 @@ public class TradeImportController {
     private long resolveOrCreateConfirmedStock(String symbol, String name) {
         Optional<Long> existing = resolveStock(symbol, name);
         if (existing.isPresent()) return existing.get();
-        if (symbol == null || !symbol.matches("[0368]\\d{5}") || name == null || name.isBlank())
+        if (symbol == null || !symbol.matches("[03568]\\d{5}") || name == null || name.isBlank())
             throw new ResponseStatusException(HttpStatus.UNPROCESSABLE_ENTITY, "invalid stock identity");
         String exchange = symbol.startsWith("6") ? "SH" : symbol.startsWith("8") ? "BJ" : "SZ";
         jdbc.sql("insert into stocks(market,symbol,name,exchange,status,data_source,source_updated_at) " +

@@ -213,11 +213,20 @@ async function importScreenshots() {
 }
 
 async function confirmImport() {
-  await api.post(`/trade-records/imports/${importResult.value.importId}/confirm`, { trades: importResult.value.trades })
-  importResult.value.status = 'CONFIRMED'
-  screenshotFiles.value = []
-  await loadTrades()
-  ElMessage.success(`已确认并保存 ${importResult.value.trades.length} 笔成交`)
+  const invalidIndex = importResult.value.trades.findIndex((trade: any) =>
+    !/^\d{6}$/.test(String(trade.symbol || '')) || !String(trade.name || '').trim()
+    || !trade.side || Number(trade.price) <= 0 || Number(trade.quantity) <= 0 || !trade.tradedAt)
+  if (invalidIndex >= 0) return ElMessage.warning(`第 ${invalidIndex + 1} 笔成交存在无效字段，请检查后再保存`)
+  try {
+    await api.post(`/trade-records/imports/${importResult.value.importId}/confirm`, { trades: importResult.value.trades })
+    importResult.value.status = 'CONFIRMED'
+    screenshotFiles.value = []
+    await loadTrades()
+    ElMessage.success(`已确认并保存 ${importResult.value.trades.length} 笔成交`)
+  } catch (error: any) {
+    if (error.response?.status === 422) ElMessage.error('存在无法匹配的证券代码或名称，请检查提示行')
+    else throw error
+  }
 }
 
 async function importHoldingSnapshot() {
