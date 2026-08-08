@@ -51,9 +51,8 @@ public class TradeImportController {
                                             @RequestPart("files") List<MultipartFile> files) {
         validateFiles(files);
         String batchHash = batchHash(files);
-        boolean duplicate = jdbc.sql("select count(*) from trade_imports where user_id=:userId and batch_hash=:batchHash")
-                .param("userId", user.id()).param("batchHash", batchHash).query(Integer.class).single() > 0;
-        if (duplicate) throw new ResponseStatusException(HttpStatus.CONFLICT, "screenshots already imported");
+        Optional<ImportResult> existing = findExistingImport(user.id(), batchHash);
+        if (existing.isPresent()) return ApiResponse.ok(existing.get());
         JsonNode recognized = recognize(files);
         JsonNode fields = recognized.path("fields");
         Optional<Long> stockId = resolveStock(fields);
@@ -122,6 +121,27 @@ public class TradeImportController {
                 .param("batchHash", batchHash)
                 .update(keyHolder, "id");
         return Objects.requireNonNull(keyHolder.getKey()).longValue();
+    }
+
+    /** 相同截图重复提交时返回原导入结果，避免重复 OCR 和重复记账。 */
+    private Optional<ImportResult> findExistingImport(long userId, String batchHash) {
+        return jdbc.sql("select id,confidence,fields_json,warnings_json,trade_record_id from trade_imports " +
+                        "where user_id=:userId and batch_hash=:batchHash")
+                .param("userId", userId).param("batchHash", batchHash)
+                .query((rs, rowNum) -> new ImportResult(
+                        rs.getLong("id"), "DUPLICATE", rs.getBigDecimal("confidence"),
+                        parseJson(rs.getString("fields_json")), mapper.createObjectNode(),
+                        parseJson(rs.getString("warnings_json")), (Long) rs.getObject("trade_record_id")))
+                .optional();
+    }
+
+    /** 数据库中的结构化 JSON 由本服务写入；若历史数据损坏则返回空对象而不暴露原文。 */
+    private JsonNode parseJson(String value) {
+        try {
+            return mapper.readTree(value);
+        } catch (Exception ignored) {
+            return mapper.createObjectNode();
+        }
     }
 
     private long insertRecord(long userId, long stockId, JsonNode fields, String note) {

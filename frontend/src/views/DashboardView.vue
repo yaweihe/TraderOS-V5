@@ -109,6 +109,10 @@ async function importScreenshots() {
       screenshotFiles.value = []
       await loadTrades()
       ElMessage.success('截图识别成功，成交已自动保存')
+    } else if (importResult.value.status === 'DUPLICATE') {
+      screenshotFiles.value = []
+      await loadTrades()
+      ElMessage.info('这组截图已经导入过，不会重复记账')
     } else {
       ElMessage.warning('部分字段需要确认后保存')
     }
@@ -193,7 +197,7 @@ onMounted(async () => {
           </el-upload>
           <el-button type="primary" :loading="importing" :disabled="!screenshotFiles.length" @click="importScreenshots">识别并保存</el-button>
           <div v-if="importResult" class="ocr-result">
-            <div><b>{{ importResult.status === 'AUTO_SAVED' ? '已自动保存' : importResult.status === 'CONFIRMED' ? '已确认保存' : '待确认' }}</b><span>置信度 {{ Math.round(importResult.confidence * 100) }}%</span></div>
+            <div><b>{{ importResult.status === 'AUTO_SAVED' ? '已自动保存' : importResult.status === 'CONFIRMED' ? '已确认保存' : importResult.status === 'DUPLICATE' ? '已导入' : '待确认' }}</b><span>置信度 {{ Math.round(importResult.confidence * 100) }}%</span></div>
             <el-form label-position="top" :disabled="importResult.status !== 'NEEDS_CONFIRMATION'">
               <el-form-item label="证券代码"><el-input v-model="importResult.fields.symbol"/></el-form-item>
               <el-form-item label="证券名称"><el-input v-model="importResult.fields.name"/></el-form-item>
