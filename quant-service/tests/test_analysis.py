@@ -1,7 +1,8 @@
 import unittest
 
 from app.analysis import (AnalysisEngine, AnalysisRequest, SAMPLE_STRATEGY, StrategySpec,
-                          ma_proximity, ma_spread, price_to_sma, validate_strategy, volume_ratio)
+                          evaluate_rules, ma_proximity, ma_spread, price_to_sma,
+                          validate_strategy, volume_ratio)
 from app.models import KLine
 from decimal import Decimal
 from datetime import datetime, timedelta
@@ -70,6 +71,22 @@ class AnalysisEngineTest(unittest.IsolatedAsyncioTestCase):
         errors = validate_strategy(invalid)
         self.assertTrue(any("op is unsupported" in error for error in errors))
         self.assertTrue(any("action is unsupported" in error for error in errors))
+
+    def test_high_priority_block_cannot_be_overridden_and_limits_take_minimum(self):
+        rules = [
+            {"id": "block", "priority": 100, "when": {"fact": "risk", "op": "gt", "value": 0.8},
+             "then": [{"action": "block_conclusion", "reason": "high_risk"}]},
+            {"id": "allow", "priority": 10, "when": {"fact": "trend", "op": "gt", "value": 0},
+             "then": [{"action": "set_permission", "value": "PLAN_ALLOWED"},
+                      {"action": "limit_position", "value": 20}]},
+            {"id": "tighter", "priority": 5, "when": {"fact": "volatility", "op": "gt", "value": 0.1},
+             "then": [{"action": "limit_position", "value": 8}]},
+        ]
+        result = evaluate_rules(rules, {"risk": 0.9, "trend": 0.1, "volatility": 0.2})
+        self.assertEqual("BLOCKED", result["permission"])
+        self.assertTrue(result["blocked"])
+        self.assertEqual(8, result["positionLimitPct"])
+        self.assertEqual([True, True, True], [item["matched"] for item in result["ruleExecutionTrace"]])
 
 
 if __name__ == "__main__":

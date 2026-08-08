@@ -60,6 +60,7 @@ const strategyJson = ref(JSON.stringify({
 }, null, 2))
 const strategyValidation = ref<any>()
 const strategySaving = ref(false)
+const analysisStrategyId = ref<number>()
 
 function logout() {
   localStorage.removeItem('accessToken')
@@ -69,6 +70,14 @@ function logout() {
 async function loadStrategies() {
   activePanel.value = 'strategy'
   strategies.value = (await api.get('/strategies')).data.data
+}
+
+async function openAnalysis() {
+  activePanel.value = 'analysis'
+  strategies.value = (await api.get('/strategies')).data.data
+  if (analysisStrategyId.value == null) {
+    analysisStrategyId.value = strategies.value.find(item => item.latestVersion > 0)?.id
+  }
 }
 
 async function selectStrategy(item: any) {
@@ -212,7 +221,8 @@ async function runAnalysis() {
   if (!selected.value) return
   loading.value = true
   try {
-    const response = await api.post(`/analyses/${selected.value.symbol}`)
+    const response = await api.post(`/analyses/${selected.value.symbol}`, undefined,
+      { params: analysisStrategyId.value == null ? {} : { strategyId: analysisStrategyId.value } })
     analysis.value = response.data.data
     analysisHistory.value = (await api.get('/analyses')).data.data
     ElMessage.success('分析完成，结果已保存')
@@ -432,7 +442,7 @@ onMounted(async () => {
     <aside class="sidebar">
       <nav class="module-nav">
         <button :class="{ active: activePanel === 'market' }" @click="activePanel = 'market'">市场终端</button>
-        <button :class="{ active: activePanel === 'analysis' }" @click="activePanel = 'analysis'">技术分析</button>
+        <button :class="{ active: activePanel === 'analysis' }" @click="openAnalysis">技术分析</button>
         <button :class="{ active: activePanel === 'trades' }" @click="activePanel = 'trades'">交易日志</button>
         <button :class="{ active: activePanel === 'review' }" @click="activePanel = 'review'">交易复盘</button>
         <button :class="{ active: activePanel === 'strategy' }" @click="loadStrategies">策略规则</button>
@@ -460,14 +470,16 @@ onMounted(async () => {
 
       <template v-else-if="activePanel === 'analysis'">
         <section class="analysis-actions">
-          <div><h2>可配置技术分析</h2><p>多周期指标、维度评分与完整解释轨迹</p></div>
-          <el-button type="primary" :loading="loading" @click="runAnalysis">分析 {{ selected?.name }}</el-button>
+          <div><h2>可配置技术分析</h2><p>多周期指标、维度评分、风险门控与完整解释轨迹</p></div>
+          <div class="analysis-strategy-select"><el-select v-model="analysisStrategyId" clearable placeholder="演示策略"><el-option v-for="item in strategies.filter(row => row.latestVersion > 0)" :key="item.id" :label="`${item.name}（v${item.latestVersion}）`" :value="item.id"/></el-select><el-button type="primary" :loading="loading" @click="runAnalysis">分析 {{ selected?.name }}</el-button></div>
         </section>
         <section v-if="analysis" class="analysis-result">
           <article class="score-orb"><small>综合评分</small><strong>{{ analysis.score }}</strong><span>{{ analysis.rating }} · 置信度 {{ Math.round(analysis.confidence * 100) }}%</span></article>
           <div class="dimension-list"><div v-for="item in analysis.dimensions" :key="item.id"><span>{{ item.id }}</span><el-progress :percentage="item.score" /></div></div>
           <div class="timeframes"><article v-for="item in analysis.multiTimeframe" :key="item.timeframe"><b>{{ item.timeframe }}</b><span :class="item.trend.toLowerCase()">{{ item.trend }}</span><small>{{ (item.strength * 100).toFixed(2) }}%</small></article></div>
+          <div class="risk-permission"><b>风险许可：{{ analysis.permission }}</b><span>{{ analysis.positionLimitPct == null ? '未限制仓位' : `仓位上限 ${analysis.positionLimitPct}%` }}</span><small>命中 {{ analysis.riskAdjustments?.length || 0 }} 项风险修正</small></div>
           <details><summary>查看指标解释轨迹（{{ analysis.explanation.length }}项）</summary><pre>{{ JSON.stringify(analysis.explanation, null, 2) }}</pre></details>
+          <details><summary>查看规则执行轨迹（{{ analysis.ruleExecutionTrace?.length || 0 }}项）</summary><pre>{{ JSON.stringify(analysis.ruleExecutionTrace, null, 2) }}</pre></details>
         </section>
         <section class="history-card"><h3>最近分析</h3><p v-if="!analysisHistory.length" class="empty">暂无记录</p><div v-for="item in analysisHistory" :key="item.id" class="history-row"><span>{{ item.name }} <small>{{ item.symbol }}</small></span><b>{{ item.decimalScore ?? '—' }} / {{ item.rating ?? '—' }}</b><time>{{ item.createdAt }}</time></div></section>
         <section class="notice"><b>说明</b><span>评分描述配置下的市场事实，不构成买卖建议或收益预测。</span></section>

@@ -213,6 +213,15 @@ def validate_rules(rules: List[Dict[str, Any]]) -> List[str]:
         for action_index, action in enumerate(actions):
             if not isinstance(action, dict) or action.get("action") not in RULE_ACTIONS:
                 errors.append(f"rules[{index}].then[{action_index}].action is unsupported")
+                continue
+            action_type = action["action"]
+            value = action.get("value")
+            if action_type == "set_permission" and value not in {"BLOCKED", "OBSERVE", "PLAN_ALLOWED"}:
+                errors.append(f"rules[{index}].then[{action_index}].value is an invalid permission")
+            if action_type == "reduce_confidence" and (not isinstance(value, (int, float)) or not 0 <= value <= 1):
+                errors.append(f"rules[{index}].then[{action_index}].value must be between 0 and 1")
+            if action_type == "limit_position" and (not isinstance(value, (int, float)) or not 0 < value <= 100):
+                errors.append(f"rules[{index}].then[{action_index}].value must be between 0 and 100")
     return errors
 
 
@@ -247,6 +256,70 @@ def _score(value: float, transform: TransformSpec) -> float:
     if transform.type == "inverse_linear":
         bounded = 1 - bounded
     return round(bounded * 100, 4)
+
+
+def evaluate_rules(rules: List[Dict[str, Any]], facts: Dict[str, Any]) -> Dict[str, Any]:
+    """按优先级执行白名单规则；阻断结论不可逆，仓位限制始终取最严格值。"""
+    permission = "OBSERVE"
+    permission_priority = None
+    position_limit = None
+    confidence_factor = 1.0
+    blocked = False
+    trace = []
+    adjustments = []
+
+    def condition(node: Dict[str, Any]) -> tuple[bool, Dict[str, Any]]:
+        if "all" in node:
+            children = [condition(child) for child in node["all"]]
+            return all(value for value, _ in children), {"operator": "all", "children": [item for _, item in children]}
+        if "any" in node:
+            children = [condition(child) for child in node["any"]]
+            return any(value for value, _ in children), {"operator": "any", "children": [item for _, item in children]}
+        if "not" in node:
+            value, child = condition(node["not"])
+            return not value, {"operator": "not", "child": child}
+        actual = facts.get(node["fact"])
+        expected = node.get("value")
+        operator = node["op"]
+        if operator == "exists": matched = actual is not None
+        elif operator == "eq": matched = actual == expected
+        elif operator == "ne": matched = actual != expected
+        elif operator == "gt": matched = actual is not None and actual > expected
+        elif operator == "gte": matched = actual is not None and actual >= expected
+        elif operator == "lt": matched = actual is not None and actual < expected
+        elif operator == "lte": matched = actual is not None and actual <= expected
+        elif operator == "between": matched = actual is not None and expected[0] <= actual <= expected[1]
+        else: matched = actual in expected
+        return matched, {"fact": node["fact"], "operator": operator, "actual": actual,
+                         "expected": expected, "matched": matched}
+
+    for rule in sorted(rules, key=lambda item: (-item["priority"], item["id"])):
+        matched, evaluation = condition(rule["when"])
+        executed = []
+        if matched:
+            for action in rule["then"]:
+                action_type = action["action"]
+                if action_type == "block_conclusion":
+                    blocked = True
+                    permission = "BLOCKED"
+                    executed.append(action)
+                elif action_type == "set_permission" and not blocked and permission_priority is None:
+                    permission = action.get("value", "OBSERVE")
+                    permission_priority = rule["priority"]
+                    executed.append(action)
+                elif action_type == "limit_position":
+                    value = float(action.get("value", 0))
+                    position_limit = value if position_limit is None else min(position_limit, value)
+                    executed.append(action)
+                elif action_type == "reduce_confidence":
+                    confidence_factor *= max(0.0, min(1.0, float(action.get("value", 1))))
+                    executed.append(action)
+            adjustments.extend({"ruleId": rule["id"], **action} for action in executed)
+        trace.append({"ruleId": rule["id"], "priority": rule["priority"], "matched": matched,
+                      "evaluation": evaluation, "executedActions": executed})
+    return {"permission": permission, "positionLimitPct": position_limit,
+            "confidenceFactor": round(confidence_factor, 4), "blocked": blocked,
+            "riskAdjustments": adjustments, "ruleExecutionTrace": trace}
 
 
 class AnalysisEngine:
@@ -316,19 +389,28 @@ class AnalysisEngine:
             dimensions.append({"id": dimension.id, "score": dimension_score, "components": component_results})
 
         total = round(weighted_total, 2)
+        rule_facts = {"quality.overall": overall_quality, "score.total": total}
+        rule_facts.update({f"indicator.{key}": value for key, value in values.items()})
+        rule_facts.update({f"dimension.{item['id']}": item["score"] for item in dimensions})
+        rules = evaluate_rules(request.strategy.rules, rule_facts)
+        adjusted_confidence = round(overall_quality * rules["confidenceFactor"], 4)
         return {
             "status": "COMPLETED",
             "symbol": request.symbol,
             "score": total,
             "rating": "A" if total >= 85 else "B" if total >= 70 else "C" if total >= 55 else "D",
-            "confidence": round(overall_quality, 4),
-            "decisionAllowed": True,
+            "confidence": adjusted_confidence,
+            "decisionAllowed": not rules["blocked"],
+            "permission": rules["permission"],
+            "positionLimitPct": rules["positionLimitPct"],
             "dataQuality": round(overall_quality, 4),
             "strategy": {"key": request.strategy.key, "version": request.strategy.version},
             "dimensions": dimensions,
             "multiTimeframe": self._multi_timeframe(datasets),
             "dataEvidence": evidence,
             "explanation": trace,
+            "riskAdjustments": rules["riskAdjustments"],
+            "ruleExecutionTrace": rules["ruleExecutionTrace"],
         }
 
     @staticmethod

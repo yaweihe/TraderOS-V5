@@ -31,13 +31,16 @@ public class AnalysisController {
     }
 
     @PostMapping("/{symbol}")
-    /** 使用当前发布的演示策略创建同步分析；后续可替换为异步任务而不改变结果模型。 */
-    public ApiResponse<JsonNode> create(@AuthenticationPrincipal UserPrincipal user, @PathVariable String symbol) {
+    /** 使用用户指定的已发布策略；未指定时保留演示策略作为兼容默认值。 */
+    public ApiResponse<JsonNode> create(@AuthenticationPrincipal UserPrincipal user, @PathVariable String symbol,
+                                        @RequestParam(required = false) Long strategyId) {
         long stockId = jdbc.sql("select id from stocks where symbol=:symbol and status='ACTIVE'")
                 .param("symbol", symbol).query(Long.class).optional()
                 .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "stock not found"));
         try {
-            JsonNode strategy = quant.get().uri("/internal/v1/strategies/sample").retrieve().body(JsonNode.class);
+            JsonNode strategy = strategyId == null
+                    ? quant.get().uri("/internal/v1/strategies/sample").retrieve().body(JsonNode.class)
+                    : publishedStrategy(user.id(), strategyId);
             JsonNode request = mapper.createObjectNode().put("symbol", symbol).set("strategy", strategy);
             JsonNode result = quant.post().uri("/internal/v1/analyses").body(request).retrieve().body(JsonNode.class);
             jdbc.sql("insert into analysis_results(user_id, stock_id, strategy_key, strategy_version, decimal_score, rating, data_quality, status, result_json) " +
@@ -48,9 +51,22 @@ public class AnalysisController {
                     .param("rating", result.path("rating").asText(null)).param("quality", result.path("dataQuality").decimalValue())
                     .param("status", result.path("status").asText()).param("result", result.toString()).update();
             return ApiResponse.ok(result);
+        } catch (ResponseStatusException exception) {
+            throw exception;
         } catch (RuntimeException exc) {
             throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "analysis unavailable", exc);
         }
+    }
+
+    private JsonNode publishedStrategy(long userId, long strategyId) {
+        String json = jdbc.sql("select v.config_json from strategy_versions v " +
+                        "join strategy_configs c on c.id=v.strategy_config_id " +
+                        "where c.id=:id and c.owner_user_id=:userId and v.status='PUBLISHED' " +
+                        "order by v.version_no desc limit 1")
+                .param("id", strategyId).param("userId", userId).query(String.class).optional()
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "published strategy not found"));
+        try { return mapper.readTree(json); }
+        catch (Exception exception) { throw new IllegalStateException("invalid published strategy json", exception); }
     }
 
     @GetMapping
