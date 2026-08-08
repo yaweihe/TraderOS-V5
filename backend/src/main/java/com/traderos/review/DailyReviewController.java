@@ -21,13 +21,16 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.time.DayOfWeek;
+import java.time.YearMonth;
+import java.time.temporal.TemporalAdjusters;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Objects;
 
-/** 汇总脱敏交易事实、调用复盘引擎并保存可追溯的每日复盘。 */
+/** 汇总脱敏交易事实，生成并保存日、周、月三个独立周期的可追溯复盘。 */
 @RestController
-@RequestMapping("/api/v1/reviews/daily")
+@RequestMapping("/api/v1/reviews")
 public class DailyReviewController {
     private final RestClient quant;
     private final JdbcClient jdbc;
@@ -40,48 +43,70 @@ public class DailyReviewController {
         this.mapper = mapper;
     }
 
-    /** 同一日期重复生成时覆盖旧结果，输入事实和版本信息始终一同保存。 */
-    @PostMapping
+    /** 同一周期重复生成时覆盖旧结果，输入事实和版本信息始终一同保存。 */
+    @PostMapping("/{period}")
     @Transactional
     public ApiResponse<ReviewView> generate(@AuthenticationPrincipal UserPrincipal user,
+                                             @PathVariable String period,
                                              @RequestParam LocalDate date) {
-        ObjectNode facts = facts(user.id(), date);
+        ReviewRange range = range(period, date);
+        ObjectNode facts = facts(user.id(), range);
         JsonNode result;
         try {
             result = quant.post().uri("/internal/v1/review-tasks").body(facts).retrieve().body(JsonNode.class);
         } catch (RuntimeException exception) {
             throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "review engine unavailable", exception);
         }
-        long id = save(user.id(), date, facts, Objects.requireNonNull(result));
-        return ApiResponse.ok(new ReviewView(id, date, facts, result, LocalDateTime.now()));
+        long id = range.type() == ReviewType.DAILY
+                ? saveDaily(user.id(), range.start(), facts, Objects.requireNonNull(result))
+                : savePeriod(user.id(), range, facts, Objects.requireNonNull(result));
+        return ApiResponse.ok(new ReviewView(id, range.type().name(), range.start(), range.end(), facts, result, LocalDateTime.now()));
     }
 
-    /** 查询指定日期的本人复盘；不生成新结果。 */
-    @GetMapping
+    /** 查询指定周期的本人复盘；不生成新结果。 */
+    @GetMapping("/{period}")
     public ApiResponse<ReviewView> get(@AuthenticationPrincipal UserPrincipal user,
+                                       @PathVariable String period,
                                        @RequestParam LocalDate date) {
+        ReviewRange range = range(period, date);
+        if (range.type() != ReviewType.DAILY) return ApiResponse.ok(getPeriod(user.id(), range));
         return ApiResponse.ok(jdbc.sql("select id,review_date,input_json,result_json,updated_at from daily_reviews " +
                         "where user_id=:userId and review_date=:date")
-                .param("userId", user.id()).param("date", date)
-                .query((rs, rowNum) -> new ReviewView(rs.getLong("id"), rs.getDate("review_date").toLocalDate(),
+                .param("userId", user.id()).param("date", range.start())
+                .query((rs, rowNum) -> new ReviewView(rs.getLong("id"), "DAILY", rs.getDate("review_date").toLocalDate(),
+                        rs.getDate("review_date").toLocalDate(),
                         parse(rs.getString("input_json")), parse(rs.getString("result_json")),
                         rs.getTimestamp("updated_at").toLocalDateTime()))
                 .optional().orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "daily review not found")));
     }
 
     /** 返回最近复盘摘要，便于页面历史查询。 */
-    @GetMapping("/history")
+    @GetMapping("/{period}/history")
     public ApiResponse<List<ReviewSummary>> history(@AuthenticationPrincipal UserPrincipal user,
+                                                     @PathVariable String period,
                                                      @RequestParam(defaultValue = "20") int limit) {
+        ReviewType type = reviewType(period);
+        if (type != ReviewType.DAILY)
+            return ApiResponse.ok(jdbc.sql("select id,review_type,period_start,period_end,model,prompt_version,updated_at " +
+                            "from period_reviews where user_id=:userId and review_type=:type order by period_start desc limit :limit")
+                    .param("userId", user.id()).param("type", type.name())
+                    .param("limit", Math.max(1, Math.min(limit, 100)))
+                    .query((rs, rowNum) -> new ReviewSummary(rs.getLong("id"), rs.getString("review_type"),
+                            rs.getDate("period_start").toLocalDate(), rs.getDate("period_end").toLocalDate(),
+                            rs.getString("model"), rs.getString("prompt_version"),
+                            rs.getTimestamp("updated_at").toLocalDateTime())).list());
         return ApiResponse.ok(jdbc.sql("select id,review_date,model,prompt_version,updated_at from daily_reviews " +
                         "where user_id=:userId order by review_date desc limit :limit")
                 .param("userId", user.id()).param("limit", Math.max(1, Math.min(limit, 100)))
-                .query(ReviewSummary.class).list());
+                .query((rs, rowNum) -> new ReviewSummary(rs.getLong("id"), "DAILY",
+                        rs.getDate("review_date").toLocalDate(), rs.getDate("review_date").toLocalDate(),
+                        rs.getString("model"), rs.getString("prompt_version"),
+                        rs.getTimestamp("updated_at").toLocalDateTime())).list());
     }
 
-    private ObjectNode facts(long userId, LocalDate date) {
-        LocalDateTime start = date.atStartOfDay();
-        LocalDateTime end = date.plusDays(1).atStartOfDay();
+    private ObjectNode facts(long userId, ReviewRange range) {
+        LocalDateTime start = range.start().atStartOfDay();
+        LocalDateTime end = range.end().plusDays(1).atStartOfDay();
         TradeFacts trades = jdbc.sql("select count(*) trade_count," +
                         "coalesce(sum(case when side='BUY' then price*quantity else 0 end),0) buy_amount," +
                         "coalesce(sum(case when side='SELL' then price*quantity else 0 end),0) sell_amount," +
@@ -91,7 +116,8 @@ public class DailyReviewController {
         int planned = jdbc.sql("select count(*) from trade_plans where user_id=:userId and created_at>=:start and created_at<:end")
                 .param("userId", userId).param("start", start).param("end", end).query(Integer.class).single();
         HoldingFacts holdings = latestHoldings(userId, end);
-        ObjectNode result = mapper.createObjectNode().put("reviewDate", date.toString())
+        ObjectNode result = mapper.createObjectNode().put("reviewDate", range.start().toString())
+                .put("reviewEndDate", range.end().toString()).put("reviewType", range.type().name())
                 .put("tradeCount", trades.tradeCount()).put("buyAmount", trades.buyAmount())
                 .put("sellAmount", trades.sellAmount()).put("totalFee", trades.totalFee())
                 .put("plannedTradeCount", planned).put("holdingCount", holdings.holdingCount())
@@ -157,7 +183,7 @@ public class DailyReviewController {
                 .param("id", snapshotId).query(HoldingFacts.class).single();
     }
 
-    private long save(long userId, LocalDate date, JsonNode facts, JsonNode result) {
+    private long saveDaily(long userId, LocalDate date, JsonNode facts, JsonNode result) {
         String inputHash = sha256(facts.toString());
         Long existing = jdbc.sql("select id from daily_reviews where user_id=:userId and review_date=:date")
                 .param("userId", userId).param("date", date).query(Long.class).optional().orElse(null);
@@ -178,6 +204,59 @@ public class DailyReviewController {
         return Objects.requireNonNull(keyHolder.getKey()).longValue();
     }
 
+    private long savePeriod(long userId, ReviewRange range, JsonNode facts, JsonNode result) {
+        String inputHash = sha256(facts.toString());
+        Long existing = jdbc.sql("select id from period_reviews where user_id=:userId and review_type=:type and period_start=:start")
+                .param("userId", userId).param("type", range.type().name()).param("start", range.start())
+                .query(Long.class).optional().orElse(null);
+        if (existing != null) {
+            jdbc.sql("update period_reviews set period_end=:end,model=:model,prompt_version=:prompt,input_hash=:hash," +
+                            "input_json=:input,result_json=:result where id=:id and user_id=:userId")
+                    .param("end", range.end()).param("model", result.path("model").asText())
+                    .param("prompt", result.path("promptVersion").asText()).param("hash", inputHash)
+                    .param("input", facts.toString()).param("result", result.toString())
+                    .param("id", existing).param("userId", userId).update();
+            return existing;
+        }
+        var keyHolder = new GeneratedKeyHolder();
+        jdbc.sql("insert into period_reviews(user_id,review_type,period_start,period_end,model,prompt_version,input_hash,input_json,result_json) " +
+                        "values (:userId,:type,:start,:end,:model,:prompt,:hash,:input,:result)")
+                .param("userId", userId).param("type", range.type().name()).param("start", range.start())
+                .param("end", range.end()).param("model", result.path("model").asText())
+                .param("prompt", result.path("promptVersion").asText()).param("hash", inputHash)
+                .param("input", facts.toString()).param("result", result.toString()).update(keyHolder, "id");
+        return Objects.requireNonNull(keyHolder.getKey()).longValue();
+    }
+
+    private ReviewView getPeriod(long userId, ReviewRange range) {
+        return jdbc.sql("select id,review_type,period_start,period_end,input_json,result_json,updated_at from period_reviews " +
+                        "where user_id=:userId and review_type=:type and period_start=:start")
+                .param("userId", userId).param("type", range.type().name()).param("start", range.start())
+                .query((rs, rowNum) -> new ReviewView(rs.getLong("id"), rs.getString("review_type"),
+                        rs.getDate("period_start").toLocalDate(), rs.getDate("period_end").toLocalDate(),
+                        parse(rs.getString("input_json")), parse(rs.getString("result_json")),
+                        rs.getTimestamp("updated_at").toLocalDateTime()))
+                .optional().orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "period review not found"));
+    }
+
+    private ReviewRange range(String value, LocalDate anchor) {
+        ReviewType type = reviewType(value);
+        if (type == ReviewType.DAILY) return new ReviewRange(type, anchor, anchor);
+        if (type == ReviewType.WEEKLY) {
+            LocalDate start = anchor.with(TemporalAdjusters.previousOrSame(DayOfWeek.MONDAY));
+            return new ReviewRange(type, start, start.plusDays(6));
+        }
+        YearMonth month = YearMonth.from(anchor);
+        return new ReviewRange(type, month.atDay(1), month.atEndOfMonth());
+    }
+
+    private ReviewType reviewType(String value) {
+        try { return ReviewType.valueOf(value.toUpperCase()); }
+        catch (IllegalArgumentException exception) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "review period must be daily, weekly or monthly");
+        }
+    }
+
     private JsonNode parse(String value) {
         try { return mapper.readTree(value); }
         catch (Exception exception) { throw new ResponseStatusException(HttpStatus.INTERNAL_SERVER_ERROR, "invalid review data"); }
@@ -190,6 +269,10 @@ public class DailyReviewController {
 
     private record TradeFacts(long tradeCount, BigDecimal buyAmount, BigDecimal sellAmount, BigDecimal totalFee) {}
     private record HoldingFacts(long holdingCount, BigDecimal holdingMarketValue, BigDecimal holdingProfitLoss) {}
-    public record ReviewView(long id, LocalDate reviewDate, JsonNode inputFacts, JsonNode result, LocalDateTime updatedAt) {}
-    public record ReviewSummary(long id, LocalDate reviewDate, String model, String promptVersion, LocalDateTime updatedAt) {}
+    private enum ReviewType { DAILY, WEEKLY, MONTHLY }
+    private record ReviewRange(ReviewType type, LocalDate start, LocalDate end) {}
+    public record ReviewView(long id, String reviewType, LocalDate reviewDate, LocalDate reviewEndDate,
+                             JsonNode inputFacts, JsonNode result, LocalDateTime updatedAt) {}
+    public record ReviewSummary(long id, String reviewType, LocalDate reviewDate, LocalDate reviewEndDate,
+                                String model, String promptVersion, LocalDateTime updatedAt) {}
 }

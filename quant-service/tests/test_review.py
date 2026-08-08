@@ -99,6 +99,22 @@ class DailyReviewEngineTest(unittest.TestCase):
         self.assertEqual("2026-08-06T14:10:47", result["crossDayPairs"][0]["buyTime"])
         self.assertEqual("304.50", result["crossDayPairs"][0]["netProfit"])
 
+    def test_weekly_review_pairs_trades_across_days_inside_week(self):
+        trades = [
+            ReviewTrade(symbol="688825", name="长鑫科技", side="BUY", price="51.330", quantity=200,
+                        fee="5.10", tradedAt="2026-08-06T14:10:47"),
+            ReviewTrade(symbol="688825", name="长鑫科技", side="SELL", price="52.930", quantity=200,
+                        fee="10.40", tradedAt="2026-08-07T13:28:53"),
+        ]
+        facts = DailyReviewFacts(reviewDate="2026-08-03", reviewEndDate="2026-08-09", reviewType="WEEKLY",
+                                 tradeCount=2, buyAmount="10266", sellAmount="10586", totalFee="15.50",
+                                 plannedTradeCount=0, holdingCount=0, holdingMarketValue=0,
+                                 holdingProfitLoss=0, trades=trades)
+        result = DailyReviewEngine().generate(facts)
+        self.assertEqual("PERIOD_CROSS_DAY", result["tradePairs"][0]["type"])
+        self.assertEqual(1, result["metrics"]["periodCrossDayCount"])
+        self.assertIn("本周", result["summary"])
+
 
 if __name__ == "__main__":
     unittest.main()

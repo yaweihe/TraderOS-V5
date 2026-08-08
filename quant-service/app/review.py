@@ -36,6 +36,8 @@ class DailyReviewFacts(BaseModel):
     """Java 侧脱敏后的每日事实，不包含用户身份、截图或自由文本备注。"""
 
     reviewDate: str
+    reviewEndDate: Optional[str] = None
+    reviewType: str = "DAILY"
     tradeCount: int = Field(ge=0)
     buyAmount: Decimal = Field(ge=0)
     sellAmount: Decimal = Field(ge=0)
@@ -66,11 +68,12 @@ class DailyReviewEngine:
         score = self._score(facts, pairs, cross_day_pairs, timing, plan_coverage)
         findings, actions = self._findings(facts, metrics, timing)
 
+        period_name = {"DAILY": "当日", "WEEKLY": "本周", "MONTHLY": "本月"}.get(facts.reviewType, "本周期")
         if facts.tradeCount == 0:
-            summary = "当日无成交，未生成交易行为评分。"
+            summary = f"{period_name}无成交，未生成交易行为评分。"
         else:
             summary = (
-                f"当日 {facts.tradeCount} 笔成交，完成 {len(pairs)} 组日内配对，"
+                f"{period_name} {facts.tradeCount} 笔成交，完成 {len(pairs)} 组区间配对，"
                 f"T 操作净盈亏 {metrics['tNetProfit']} 元，跨日交易净盈亏 {metrics['crossDayNetProfit']} 元，"
                 f"今日操作评分 {score['total']} 分。"
             )
@@ -111,7 +114,8 @@ class DailyReviewEngine:
                     quantity = min(remaining, opened["remaining"])
                     buy = trade if trade.side == "BUY" else opened["trade"]
                     sell = opened["trade"] if trade.side == "BUY" else trade
-                    kind = "REVERSE_T" if trade.side == "BUY" else "NORMAL_T"
+                    kind = "PERIOD_CROSS_DAY" if buy.tradedAt.date() != sell.tradedAt.date() \
+                        else "REVERSE_T" if trade.side == "BUY" else "NORMAL_T"
                     buy_fee = buy.fee / buy.quantity * quantity
                     sell_fee = sell.fee / sell.quantity * quantity
                     gross = (sell.price - buy.price) * quantity
@@ -193,10 +197,9 @@ class DailyReviewEngine:
     def _analyze_timing(self, facts: DailyReviewFacts) -> list[dict]:
         """用当日分钟线评估成交区间位置及成交前后走势；无同日行情时明确降级。"""
         results: list[dict] = []
-        review_date = datetime.fromisoformat(facts.reviewDate).date()
         for trade in sorted(facts.trades, key=lambda item: item.tradedAt):
             bars = sorted([bar for bar in facts.marketBars.get(trade.symbol, [])
-                           if bar.timestamp.date() == review_date], key=lambda item: item.timestamp)
+                           if bar.timestamp.date() == trade.tradedAt.date()], key=lambda item: item.timestamp)
             if not bars:
                 results.append(self._timing_row(trade, "UNAVAILABLE", None, None, None))
                 continue
@@ -223,13 +226,15 @@ class DailyReviewEngine:
     def _metrics(self, pairs: list[dict], cross_day_pairs: list[dict], turnover: Decimal, fee_rate: Decimal,
                  plan_coverage: Decimal) -> dict:
         normal = sum(1 for pair in pairs if pair["type"] == "NORMAL_T")
-        reverse = len(pairs) - normal
+        reverse = sum(1 for pair in pairs if pair["type"] == "REVERSE_T")
+        period_cross = sum(1 for pair in pairs if pair["type"] == "PERIOD_CROSS_DAY")
         successes = sum(1 for pair in pairs if pair["result"] == "SUCCESS")
         net = sum((Decimal(pair["netProfit"]) for pair in pairs), ZERO)
         cross_day_net = sum((Decimal(pair["netProfit"]) for pair in cross_day_pairs), ZERO)
         return {"turnover": self._money(turnover), "feeRate": str(fee_rate.quantize(Decimal("0.000001"))),
                 "planCoverage": str(plan_coverage.quantize(Decimal("0.0001"))), "normalTCount": normal,
-                "reverseTCount": reverse, "tPairCount": len(pairs), "tSuccessCount": successes,
+                "reverseTCount": reverse, "periodCrossDayCount": period_cross,
+                "tPairCount": len(pairs), "tSuccessCount": successes,
                 "tSuccessRate": str((Decimal(successes) / len(pairs) if pairs else ZERO).quantize(Decimal("0.0001"))),
                 "tNetProfit": self._money(net), "crossDayPairCount": len(cross_day_pairs),
                 "crossDayNetProfit": self._money(cross_day_net)}

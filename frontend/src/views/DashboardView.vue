@@ -36,6 +36,7 @@ const holdingImportResult = ref<any>()
 const holdingImporting = ref(false)
 const holdingSnapshots = ref<any[]>([])
 const reviewDate = ref(new Date().toISOString().slice(0, 10))
+const reviewPeriod = ref<'daily' | 'weekly' | 'monthly'>('daily')
 const dailyReview = ref<any>()
 const reviewHistory = ref<any[]>([])
 const reviewLoading = ref(false)
@@ -242,19 +243,25 @@ async function loadHoldingSnapshots() {
 async function generateDailyReview() {
   reviewLoading.value = true
   try {
-    dailyReview.value = (await api.post('/reviews/daily', null, { params: { date: reviewDate.value } })).data.data
-    reviewHistory.value = (await api.get('/reviews/daily/history')).data.data
-    ElMessage.success('每日复盘已生成并保存')
+    dailyReview.value = (await api.post(`/reviews/${reviewPeriod.value}`, null, { params: { date: reviewDate.value } })).data.data
+    reviewHistory.value = (await api.get(`/reviews/${reviewPeriod.value}/history`)).data.data
+    ElMessage.success('复盘已生成并保存')
   } finally { reviewLoading.value = false }
 }
 
 async function loadDailyReview(date: string) {
   reviewDate.value = date
-  dailyReview.value = (await api.get('/reviews/daily', { params: { date } })).data.data
+  dailyReview.value = (await api.get(`/reviews/${reviewPeriod.value}`, { params: { date } })).data.data
+}
+
+async function changeReviewPeriod(period: 'daily' | 'weekly' | 'monthly') {
+  reviewPeriod.value = period
+  dailyReview.value = undefined
+  reviewHistory.value = (await api.get(`/reviews/${period}/history`)).data.data
 }
 
 function reviewLabel(value: string) {
-  return ({ NORMAL_T: '正 T', REVERSE_T: '倒 T', SUCCESS: '成功', FAILED: '失败',
+  return ({ NORMAL_T: '正 T', REVERSE_T: '倒 T', PERIOD_CROSS_DAY: '区间跨日', SUCCESS: '成功', FAILED: '失败',
     GOOD_TIMING: '买卖点较好', CHASE_SUCCESS: '追涨成功', CHASE_FAILED: '追涨失败',
     STOP_EFFECTIVE: '有效止损', PANIC_SELL: '疑似杀跌', NEUTRAL: '中性',
     UNAVAILABLE: '行情不足' } as Record<string, string>)[value] || value
@@ -287,7 +294,7 @@ onMounted(async () => {
         <button :class="{ active: activePanel === 'market' }" @click="activePanel = 'market'">市场终端</button>
         <button :class="{ active: activePanel === 'analysis' }" @click="activePanel = 'analysis'">技术分析</button>
         <button :class="{ active: activePanel === 'trades' }" @click="activePanel = 'trades'">交易日志</button>
-        <button :class="{ active: activePanel === 'review' }" @click="activePanel = 'review'">每日复盘</button>
+        <button :class="{ active: activePanel === 'review' }" @click="activePanel = 'review'">交易复盘</button>
       </nav>
       <div class="nav-title watchlist-title"><span>自选股票</span><button title="添加自选" @click="openWatchlistDialog">＋</button></div>
       <button v-for="stock in stocks" :key="stock.id" :class="['stock-row', { active: selected?.id === stock.id }]" @click="loadStock(stock)">
@@ -397,17 +404,23 @@ onMounted(async () => {
 
       <template v-else>
         <section class="analysis-actions">
-          <div><h2>AI 每日复盘</h2><p>基于脱敏成交、计划、费用和持仓事实生成可追溯复盘</p></div>
+          <div><h2>AI 交易复盘</h2><p>按日、自然周或自然月汇总成交配对、费用、纪律和操作质量</p></div>
           <div><el-date-picker v-model="reviewDate" type="date" value-format="YYYY-MM-DD"/><el-button type="primary" :loading="reviewLoading" @click="generateDailyReview">生成复盘</el-button></div>
         </section>
+        <el-radio-group :model-value="reviewPeriod" @change="changeReviewPeriod">
+          <el-radio-button value="daily">每日复盘</el-radio-button>
+          <el-radio-button value="weekly">每周复盘</el-radio-button>
+          <el-radio-button value="monthly">每月复盘</el-radio-button>
+        </el-radio-group>
         <template v-if="dailyReview">
+          <section class="notice"><b>复盘区间</b><span>{{ dailyReview.reviewDate }} 至 {{ dailyReview.reviewEndDate }}</span></section>
           <section class="metric-grid">
             <article><label>成交笔数</label><strong>{{ dailyReview.inputFacts.tradeCount }}</strong><small>计划 {{ dailyReview.inputFacts.plannedTradeCount }} 笔</small></article>
             <article><label>T 操作净盈亏</label><strong>{{ dailyReview.result.metrics.tNetProfit ?? '0.00' }}</strong><small>成功率 {{ dailyReview.result.metrics.tSuccessRate ?? '0.0000' }}</small></article>
             <article><label>今日操作评分</label><strong>{{ dailyReview.result.operationScore?.total ?? '—' }}</strong><small>{{ dailyReview.result.operationScore?.grade ?? '暂无评分' }}</small></article>
           </section>
           <section class="history-card"><h3>复盘摘要</h3><p>{{ dailyReview.result.summary }}</p></section>
-          <section class="history-card"><h3>当日成交配对</h3><p v-if="!dailyReview.result.tradePairs?.length" class="empty">没有可配对的当日买卖</p><div v-for="(pair, index) in dailyReview.result.tradePairs" :key="`${pair.symbol}-${index}`" class="history-row"><span>{{ pair.name }} · {{ reviewLabel(pair.type) }}<small>{{ pairTimeline(pair) }}</small></span><b>{{ pair.quantity }} 股 · 净盈亏 {{ pair.netProfit }}</b><time>{{ reviewLabel(pair.result) }} · 费用 {{ pair.allocatedFee }}</time></div></section>
+          <section class="history-card"><h3>区间内成交配对</h3><p v-if="!dailyReview.result.tradePairs?.length" class="empty">没有可配对的区间买卖</p><div v-for="(pair, index) in dailyReview.result.tradePairs" :key="`${pair.symbol}-${index}`" class="history-row"><span>{{ pair.name }} · {{ reviewLabel(pair.type) }}<small>{{ pairTimeline(pair) }}</small></span><b>{{ pair.quantity }} 股 · 净盈亏 {{ pair.netProfit }}</b><time>{{ reviewLabel(pair.result) }} · 费用 {{ pair.allocatedFee }}</time></div></section>
           <section class="history-card"><h3>跨日成交配对</h3><p v-if="!dailyReview.result.crossDayPairs?.length" class="empty">没有可匹配历史成本的跨日卖出</p><div v-for="(pair, index) in dailyReview.result.crossDayPairs" :key="`cross-${pair.symbol}-${index}`" class="history-row"><span>{{ pair.name }} · 隔日交易<small>{{ pair.buyTime }} 买入 → {{ pair.sellTime }} 卖出</small></span><b>{{ pair.quantity }} 股 · 净盈亏 {{ pair.netProfit }}</b><time>持有 {{ pair.holdingDays }} 天 · {{ reviewLabel(pair.result) }}</time></div></section>
           <section class="history-card"><h3>买卖点与行为分析</h3><p v-if="!dailyReview.result.timingAnalysis?.length" class="empty">暂无成交分析</p><div v-for="(item, index) in dailyReview.result.timingAnalysis" :key="`${item.symbol}-${item.tradedAt}-${index}`" class="history-row"><span>{{ item.name }} · {{ item.side === 'BUY' ? '买入' : '卖出' }}<small>{{ item.tradedAt }} · {{ item.price }}</small></span><b>{{ reviewLabel(item.label) }}</b><time>{{ item.rangePosition == null ? '缺少同日分钟行情' : `日内位置 ${item.rangePosition}` }}</time></div></section>
           <section v-if="dailyReview.result.operationScore" class="history-card"><h3>评分构成</h3><div class="score-breakdown"><span>盈亏结果 {{ dailyReview.result.operationScore.profitability }}/30</span><span>T 执行 {{ dailyReview.result.operationScore.tExecution }}/30</span><span>买卖点 {{ dailyReview.result.operationScore.timing }}/25</span><span>计划纪律 {{ dailyReview.result.operationScore.discipline }}/15</span></div><p>{{ dailyReview.result.operationScore.explanation }}</p></section>
@@ -415,7 +428,7 @@ onMounted(async () => {
           <section class="history-card"><h3>下一步改进</h3><p v-for="action in dailyReview.result.actions" :key="action">• {{ action }}</p></section>
           <section class="notice"><b>可追溯信息</b><span>模型 {{ dailyReview.result.model }} · 提示版本 {{ dailyReview.result.promptVersion }}。{{ dailyReview.result.disclaimer }}</span></section>
         </template>
-        <section class="history-card"><h3>历史复盘</h3><p v-if="!reviewHistory.length" class="empty">暂无复盘</p><div v-for="item in reviewHistory" :key="item.id" class="history-row" @click="loadDailyReview(item.reviewDate)"><span>{{ item.reviewDate }}<small>{{ item.model }}</small></span><b>{{ item.promptVersion }}</b><time>{{ item.updatedAt }}</time></div></section>
+        <section class="history-card"><h3>历史复盘</h3><p v-if="!reviewHistory.length" class="empty">暂无复盘</p><div v-for="item in reviewHistory" :key="item.id" class="history-row" @click="loadDailyReview(item.reviewDate)"><span>{{ item.reviewDate }} 至 {{ item.reviewEndDate }}<small>{{ item.model }}</small></span><b>{{ item.promptVersion }}</b><time>{{ item.updatedAt }}</time></div></section>
       </template>
     </main>
     <el-dialog v-model="watchlistDialogVisible" title="添加自选股票" width="520px">
