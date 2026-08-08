@@ -39,10 +39,42 @@ const reviewDate = ref(new Date().toISOString().slice(0, 10))
 const dailyReview = ref<any>()
 const reviewHistory = ref<any[]>([])
 const reviewLoading = ref(false)
+const watchlistDialogVisible = ref(false)
+const watchlistOptions = ref<Stock[]>([])
+const watchlistSearchId = ref<number>()
 
 function logout() {
   localStorage.removeItem('accessToken')
   location.assign('/login')
+}
+
+async function loadWatchlist() {
+  stocks.value = (await api.get('/watchlist')).data.data
+}
+
+async function openWatchlistDialog() {
+  watchlistDialogVisible.value = true
+  await searchWatchlistStocks('')
+}
+
+async function searchWatchlistStocks(keyword: string) {
+  watchlistOptions.value = (await api.get('/stocks', { params: { keyword } })).data.data
+}
+
+function isWatched(stockId: number) {
+  return stocks.value.some(stock => stock.id === stockId)
+}
+
+async function addToWatchlist(stock: Stock) {
+  await api.post(`/watchlist/${stock.id}`)
+  await loadWatchlist()
+  ElMessage.success(`${stock.name}已加入自选`)
+}
+
+async function removeFromWatchlist(stock: Stock) {
+  await api.delete(`/watchlist/${stock.id}`)
+  await loadWatchlist()
+  ElMessage.success(`${stock.name}已移出自选`)
 }
 
 async function loadStock(stock: Stock) {
@@ -200,8 +232,7 @@ async function loadDailyReview(date: string) {
 }
 
 onMounted(async () => {
-  const response = await api.get('/watchlist')
-  stocks.value = response.data.data
+  await loadWatchlist()
   await Promise.all([searchPlanStocks(''), searchRecordStocks('')])
   if (stocks.value.length) await loadStock(stocks.value[0])
   analysisHistory.value = (await api.get('/analyses')).data.data
@@ -223,9 +254,10 @@ onMounted(async () => {
         <button :class="{ active: activePanel === 'trades' }" @click="activePanel = 'trades'">交易日志</button>
         <button :class="{ active: activePanel === 'review' }" @click="activePanel = 'review'">每日复盘</button>
       </nav>
-      <p class="nav-title">自选股票</p>
+      <div class="nav-title watchlist-title"><span>自选股票</span><button title="添加自选" @click="openWatchlistDialog">＋</button></div>
       <button v-for="stock in stocks" :key="stock.id" :class="['stock-row', { active: selected?.id === stock.id }]" @click="loadStock(stock)">
         <span><b>{{ stock.name }}</b><small>{{ stock.symbol }}</small></span><i>›</i>
+        <i class="remove-watch" title="移出自选" @click.stop="removeFromWatchlist(stock)">×</i>
       </button>
     </aside>
     <main class="dashboard" v-loading="loading">
@@ -344,5 +376,17 @@ onMounted(async () => {
         <section class="history-card"><h3>历史复盘</h3><p v-if="!reviewHistory.length" class="empty">暂无复盘</p><div v-for="item in reviewHistory" :key="item.id" class="history-row" @click="loadDailyReview(item.reviewDate)"><span>{{ item.reviewDate }}<small>{{ item.model }}</small></span><b>{{ item.promptVersion }}</b><time>{{ item.updatedAt }}</time></div></section>
       </template>
     </main>
+    <el-dialog v-model="watchlistDialogVisible" title="添加自选股票" width="520px">
+      <el-select v-model="watchlistSearchId" filterable remote reserve-keyword :remote-method="searchWatchlistStocks" placeholder="输入证券代码或名称" style="width:100%">
+        <el-option v-for="stock in watchlistOptions" :key="stock.id" :label="`${stock.name}（${stock.symbol}）`" :value="stock.id"/>
+      </el-select>
+      <div class="watchlist-search-results">
+        <div v-for="stock in watchlistOptions" :key="stock.id" class="watchlist-search-row">
+          <span><b>{{ stock.name }}</b><small>{{ stock.symbol }} · {{ stock.market }}</small></span>
+          <el-button v-if="!isWatched(stock.id)" size="small" type="primary" @click="addToWatchlist(stock)">加入自选</el-button>
+          <el-button v-else size="small" disabled>已添加</el-button>
+        </div>
+      </div>
+    </el-dialog>
   </div>
 </template>
