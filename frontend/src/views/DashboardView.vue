@@ -205,13 +205,14 @@ onMounted(async () => {
               <el-form-item label="成交时间"><el-input v-model="importResult.fields.tradedAt"/></el-form-item>
               <el-form-item label="价格"><el-input v-model="importResult.fields.price"/></el-form-item>
               <el-form-item label="数量"><el-input v-model="importResult.fields.quantity"/></el-form-item>
-              <el-form-item label="费用"><el-input v-model="importResult.fields.fee"/></el-form-item>
+              <el-form-item label="成交金额"><el-input v-model="importResult.fields.amount" disabled/></el-form-item>
+              <el-form-item label="交易手续费"><el-input v-model="importResult.fields.fee"/></el-form-item>
             </el-form>
             <el-alert v-for="warning in importResult.warnings" :key="warning" :title="warning" type="warning" :closable="false"/>
             <el-button v-if="importResult.status === 'NEEDS_CONFIRMATION'" type="warning" @click="confirmImport">确认字段并保存</el-button>
           </div>
         </section>
-        <section class="trade-stats"><article><small>成交笔数</small><strong>{{ stats.tradeCount }}</strong></article><article><small>买入金额</small><strong>{{ stats.buyAmount }}</strong></article><article><small>卖出金额</small><strong>{{ stats.sellAmount }}</strong></article><article><small>累计费用</small><strong>{{ stats.totalFee }}</strong></article></section>
+        <section class="trade-stats"><article><small>成交笔数</small><strong>{{ stats.tradeCount }}</strong></article><article><small>买入成交金额</small><strong>{{ stats.buyAmount }}</strong></article><article><small>卖出成交金额</small><strong>{{ stats.sellAmount }}</strong></article><article><small>交易手续费合计</small><strong>{{ stats.totalFee }}</strong></article></section>
         <section class="trade-grid">
           <article class="form-card"><h3>新建交易计划 · {{ selected?.name }}</h3><el-select v-model="planForm.tradeType"><el-option label="波段" value="SWING"/><el-option label="趋势" value="TREND"/><el-option label="低吸" value="PULLBACK"/></el-select><el-input v-model="planForm.thesis" type="textarea" :rows="3" placeholder="交易逻辑"/><el-input v-model="planForm.targetPrice" placeholder="目标价格（可选）"/><el-input v-model="planForm.stopPrice" placeholder="止损价格"/><el-input-number v-model="planForm.plannedPositionPct" :min="0.01" :max="100"/><el-button type="primary" @click="createPlan">保存计划</el-button></article>
           <article class="form-card"><h3>手工成交记录 · {{ selected?.name }}</h3><el-radio-group v-model="recordForm.side"><el-radio-button value="BUY">买入</el-radio-button><el-radio-button value="SELL">卖出</el-radio-button></el-radio-group><el-input v-model="recordForm.price" placeholder="成交价格"/><el-input v-model="recordForm.quantity" placeholder="成交数量"/><el-input-number v-model="recordForm.fee" :min="0"/><el-input v-model="recordForm.note" placeholder="备注（可选）"/><el-button type="primary" @click="createRecord">保存成交</el-button></article>

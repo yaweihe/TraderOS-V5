@@ -32,6 +32,7 @@ import java.util.*;
 @RestController
 @RequestMapping("/api/v1/trade-records/imports")
 public class TradeImportController {
+    private static final int OCR_PARSER_VERSION = 2;
     private static final Set<String> ALLOWED_TYPES = Set.of("image/png", "image/jpeg");
     private final RestClient quant;
     private final JdbcClient jdbc;
@@ -51,18 +52,26 @@ public class TradeImportController {
                                             @RequestPart("files") List<MultipartFile> files) {
         validateFiles(files);
         String batchHash = batchHash(files);
-        Optional<ImportResult> existing = findExistingImport(user.id(), batchHash);
-        if (existing.isPresent()) return ApiResponse.ok(existing.get());
+        Optional<ExistingImport> existing = findExistingImport(user.id(), batchHash);
+        if (existing.filter(row -> row.parserVersion() >= OCR_PARSER_VERSION).isPresent())
+            return ApiResponse.ok(existing.get().asDuplicate());
         JsonNode recognized = recognize(files);
         JsonNode fields = recognized.path("fields");
         Optional<Long> stockId = resolveStock(fields);
+        stockId.ifPresent(id -> normalizeStock(fields, id));
         boolean eligible = recognized.path("autoSaveEligible").asBoolean() && stockId.isPresent();
         String status = eligible ? "AUTO_SAVED" : "NEEDS_CONFIRMATION";
-        long importId = insertImport(user.id(), status, recognized, files, batchHash);
-        Long recordId = null;
+        long importId = existing.map(ExistingImport::id)
+                .orElseGet(() -> insertImport(user.id(), status, recognized, files, batchHash));
+        if (existing.isPresent()) updateImport(importId, status, recognized);
+        Long recordId = existing.map(ExistingImport::tradeRecordId).orElse(null);
         if (eligible) {
-            recordId = insertRecord(user.id(), stockId.get(), fields, "截图 OCR 自动导入");
-            linkRecord(importId, recordId);
+            if (recordId == null) {
+                recordId = insertRecord(user.id(), stockId.get(), fields, "截图 OCR 自动导入");
+                linkRecord(importId, recordId);
+            } else {
+                updateRecord(recordId, user.id(), stockId.get(), fields);
+            }
         }
         return ApiResponse.ok(new ImportResult(importId, status, recognized.path("confidence").decimalValue(),
                 fields, recognized.path("fieldConfidence"), recognized.path("warnings"), recordId));
@@ -111,28 +120,39 @@ public class TradeImportController {
 
     private long insertImport(long userId, String status, JsonNode recognized, List<MultipartFile> files, String batchHash) {
         var keyHolder = new GeneratedKeyHolder();
-        jdbc.sql("insert into trade_imports(user_id,status,confidence,fields_json,warnings_json,file_hashes_json,batch_hash) " +
-                        "values (:userId,:status,:confidence,:fields,:warnings,:hashes,:batchHash)")
+        jdbc.sql("insert into trade_imports(user_id,status,confidence,fields_json,warnings_json,file_hashes_json,batch_hash,parser_version) " +
+                        "values (:userId,:status,:confidence,:fields,:warnings,:hashes,:batchHash,:parserVersion)")
                 .param("userId", userId).param("status", status)
                 .param("confidence", recognized.path("confidence").decimalValue())
                 .param("fields", recognized.path("fields").toString())
                 .param("warnings", recognized.path("warnings").toString())
                 .param("hashes", mapper.valueToTree(files.stream().map(this::hash).toList()).toString())
                 .param("batchHash", batchHash)
+                .param("parserVersion", OCR_PARSER_VERSION)
                 .update(keyHolder, "id");
         return Objects.requireNonNull(keyHolder.getKey()).longValue();
     }
 
     /** 相同截图重复提交时返回原导入结果，避免重复 OCR 和重复记账。 */
-    private Optional<ImportResult> findExistingImport(long userId, String batchHash) {
-        return jdbc.sql("select id,confidence,fields_json,warnings_json,trade_record_id from trade_imports " +
+    private Optional<ExistingImport> findExistingImport(long userId, String batchHash) {
+        return jdbc.sql("select id,confidence,fields_json,warnings_json,trade_record_id,parser_version from trade_imports " +
                         "where user_id=:userId and batch_hash=:batchHash")
                 .param("userId", userId).param("batchHash", batchHash)
-                .query((rs, rowNum) -> new ImportResult(
-                        rs.getLong("id"), "DUPLICATE", rs.getBigDecimal("confidence"),
+                .query((rs, rowNum) -> new ExistingImport(
+                        rs.getLong("id"), rs.getInt("parser_version"), rs.getBigDecimal("confidence"),
                         parseJson(rs.getString("fields_json")), mapper.createObjectNode(),
                         parseJson(rs.getString("warnings_json")), (Long) rs.getObject("trade_record_id")))
                 .optional();
+    }
+
+    /** 旧解析版本重新上传时更新原导入记录，避免保留错误方向或重复生成成交。 */
+    private void updateImport(long importId, String status, JsonNode recognized) {
+        jdbc.sql("update trade_imports set status=:status,confidence=:confidence,fields_json=:fields," +
+                        "warnings_json=:warnings,parser_version=:parserVersion where id=:id")
+                .param("status", status).param("confidence", recognized.path("confidence").decimalValue())
+                .param("fields", recognized.path("fields").toString())
+                .param("warnings", recognized.path("warnings").toString())
+                .param("parserVersion", OCR_PARSER_VERSION).param("id", importId).update();
     }
 
     /** 数据库中的结构化 JSON 由本服务写入；若历史数据损坏则返回空对象而不暴露原文。 */
@@ -157,6 +177,18 @@ public class TradeImportController {
         return Objects.requireNonNull(keyHolder.getKey()).longValue();
     }
 
+    /** 用新版 OCR 结果原地纠正此前自动保存的成交记录。 */
+    private void updateRecord(long recordId, long userId, long stockId, JsonNode fields) {
+        jdbc.sql("update trade_records set stock_id=:stockId,side=:side,price=:price,quantity=:quantity," +
+                        "fee=:fee,traded_at=:tradedAt where id=:id and user_id=:userId")
+                .param("stockId", stockId).param("side", fields.path("side").asText())
+                .param("price", new BigDecimal(fields.path("price").asText()))
+                .param("quantity", new BigDecimal(fields.path("quantity").asText()))
+                .param("fee", new BigDecimal(fields.path("fee").asText("0")))
+                .param("tradedAt", LocalDateTime.parse(fields.path("tradedAt").asText()))
+                .param("id", recordId).param("userId", userId).update();
+    }
+
     private void linkRecord(long importId, long recordId) {
         jdbc.sql("update trade_imports set trade_record_id=:recordId,confirmed_at=current_timestamp where id=:id")
                 .param("recordId", recordId).param("id", importId).update();
@@ -167,11 +199,24 @@ public class TradeImportController {
     }
 
     private Optional<Long> resolveStock(String symbol, String name) {
-        if (symbol != null)
-            return jdbc.sql("select id from stocks where symbol=:symbol and status='ACTIVE'").param("symbol", symbol).query(Long.class).optional();
+        if (symbol != null) {
+            Optional<Long> matched = jdbc.sql("select id from stocks where symbol=:symbol and status='ACTIVE'")
+                    .param("symbol", symbol).query(Long.class).optional();
+            if (matched.isPresent()) return matched;
+        }
         if (name != null)
             return jdbc.sql("select id from stocks where name=:name and status='ACTIVE'").param("name", name).query(Long.class).optional();
         return Optional.empty();
+    }
+
+    /** OCR 可只识别出名称；匹配股票主数据后统一回填标准证券代码和名称。 */
+    private void normalizeStock(JsonNode fields, long stockId) {
+        StockIdentity stock = jdbc.sql("select symbol,name from stocks where id=:id")
+                .param("id", stockId).query(StockIdentity.class).single();
+        if (fields instanceof com.fasterxml.jackson.databind.node.ObjectNode object) {
+            object.put("symbol", stock.symbol());
+            object.put("name", stock.name());
+        }
     }
 
     private void validateFiles(List<MultipartFile> files) {
@@ -207,6 +252,13 @@ public class TradeImportController {
 
     public record ImportResult(long importId, String status, BigDecimal confidence, JsonNode fields,
                                JsonNode fieldConfidence, JsonNode warnings, Long tradeRecordId) {}
+    private record ExistingImport(long id, int parserVersion, BigDecimal confidence, JsonNode fields,
+                                  JsonNode fieldConfidence, JsonNode warnings, Long tradeRecordId) {
+        ImportResult asDuplicate() {
+            return new ImportResult(id, "DUPLICATE", confidence, fields, fieldConfidence, warnings, tradeRecordId);
+        }
+    }
+    private record StockIdentity(String symbol, String name) {}
     public record ConfirmRequest(String symbol, String name, @Pattern(regexp="BUY|SELL") String side,
                                  @NotNull @Positive BigDecimal price, @NotNull @Positive BigDecimal quantity,
                                  @NotNull @PositiveOrZero BigDecimal fee, @NotNull LocalDateTime tradedAt) {}

@@ -30,15 +30,16 @@ class TradeScreenshotParser:
     def parse(self, pages: Sequence[List[OcrLine]]) -> Dict[str, Any]:
         lines = [line for page in pages for line in page]
         page_types = [self._classify(page) for page in pages]
+        trade_lines = [line for page, page_type in zip(pages, page_types) if page_type == "TRADE_DETAIL" for line in page]
         symbol = self._symbol(lines)
         name = self._name(lines)
-        action_line = self._find(lines, ("建仓", "加仓", "买入", "清仓", "减仓", "卖出"))
+        action_line = self._action_line(trade_lines)
         side = self._side(action_line.text if action_line else "")
-        traded_at = self._datetime(lines)
-        price = self._value_after_label(lines, "价格")
-        amount = self._value_after_label(lines, "金额")
-        quantity = self._value_after_label(lines, "数量", integer=True)
-        fee = self._value_after_label(lines, "费用")
+        traded_at = self._datetime(trade_lines)
+        price = self._value_after_label(trade_lines, "价格")
+        amount = self._value_after_label(trade_lines, "金额")
+        quantity = self._value_after_label(trade_lines, "数量", integer=True)
+        fee = self._value_after_label(trade_lines, "费用")
 
         field_confidence = {
             "symbol": self._confidence_for(lines, symbol),
@@ -85,7 +86,10 @@ class TradeScreenshotParser:
 
     @staticmethod
     def _symbol(lines: Sequence[OcrLine]) -> Optional[str]:
-        for line in sorted(lines, key=lambda item: item.y):
+        # 同花顺详情页通常不展示代码；只在顶部证券信息区或带市场标识的文本中取值，
+        # 避免把日期、成交量及图表坐标误判为证券代码。
+        candidates = [line for line in lines if line.y < 450 or any(marker in line.text for marker in ("沪", "深", "京", "股通"))]
+        for line in sorted(candidates, key=lambda item: item.y):
             match = re.search(r"(?<!\d)([03668]\d{5})(?!\d)", line.text.replace(" ", ""))
             if match:
                 return match.group(1)
@@ -102,8 +106,13 @@ class TradeScreenshotParser:
         return None
 
     @staticmethod
-    def _find(lines: Sequence[OcrLine], keywords: Sequence[str]) -> Optional[OcrLine]:
-        return next((line for line in lines if any(word in line.text for word in keywords)), None)
+    def _action_line(lines: Sequence[OcrLine]) -> Optional[OcrLine]:
+        actions = ("建仓", "加仓", "买入", "清仓", "减仓", "卖出")
+        # 交易动作必须是详情区中的独立字段，不采纳 K 线图上的历史买卖标记。
+        record_headers = [line.y for line in lines if "交易记录" in line.text]
+        detail_top = min(record_headers) if record_headers else 0
+        return next((line for line in sorted(lines, key=lambda item: (item.y, item.x)) if line.y >= detail_top
+                     if any(line.text.strip().startswith(word) for word in actions)), None)
 
     @staticmethod
     def _side(action: str) -> Optional[str]:
@@ -126,11 +135,15 @@ class TradeScreenshotParser:
     @staticmethod
     def _value_after_label(lines: Sequence[OcrLine], label: str, integer: bool = False) -> Tuple[Optional[str], float]:
         ordered = sorted(lines, key=lambda item: (item.y, item.x))
-        for index, line in enumerate(ordered):
+        for line in ordered:
             if label not in line.text:
                 continue
-            candidates = [item for item in ordered if item.y >= line.y and item.y - line.y < 150 and item.text != line.text]
-            for candidate in candidates[:5]:
+            # 同花顺把标签和值排在同一视觉行；选择同行右侧最近的数字。
+            candidates = sorted(
+                (item for item in ordered if item.x > line.x and abs(item.y - line.y) < 65),
+                key=lambda item: (item.x - line.x, abs(item.y - line.y)),
+            )
+            for candidate in candidates:
                 match = re.search(r"\d+(?:\.\d+)?", candidate.text.replace(",", ""))
                 if not match:
                     continue
