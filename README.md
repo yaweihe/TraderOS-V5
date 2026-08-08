@@ -105,9 +105,13 @@ Phase 2 内置 `sma`、`rate_of_change`、`normalized_range` 插件和线性评�
 - `POST /api/v1/strategies/{id}/validate`：校验指标 DAG 与白名单规则 DSL
 - `POST /api/v1/strategies/{id}/publish`：发布不可变新版本
 - `GET /api/v1/strategies/{id}/versions`：查询历史发布版本
+- `POST /api/v1/strategies/{id}/simulate?symbol=`：使用草稿模拟运行，不写正式分析历史
+- `GET /api/v1/strategies/{id}/diff?fromVersion=&toVersion=`：比较两个发布版本
+- `POST /api/v1/strategies/{id}/versions/{version}/rollback`：复制旧快照并发布为新版本
+- `GET /api/v1/strategies/{id}/audit`：查询策略操作审计日志
 - `POST /api/v1/analyses/{symbol}?strategyId=`：使用本人指定的最新已发布策略执行分析
 
-规则 DSL 只允许文档约定的比较、逻辑操作符和风险动作，不执行 Python、JavaScript、SQL 或动态表达式。规则按优先级执行，阻断结论不可逆，多条仓位限制取最严格值；每次分析保存条件真假值、执行动作和风险修正轨迹。模拟运行、版本差异与回滚将在后续 Phase 4 切片完成。
+规则 DSL 只允许文档约定的比较、逻辑操作符和风险动作，不执行 Python、JavaScript、SQL 或动态表达式。规则按优先级执行，阻断结论不可逆，多条仓位限制取最严格值；每次分析保存条件真假值、执行动作和风险修正轨迹。发布版本不可修改，回滚通过复制旧快照形成新版本，所有策略变更均保留用户隔离的审计记录。
 
 ## 安全说明
 

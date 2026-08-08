@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import * as echarts from 'echarts'
 import { nextTick, onMounted, reactive, ref } from 'vue'
-import { ElMessage } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import { api } from '../api'
 
 type Stock = { id: number; market: string; symbol: string; name: string }
@@ -61,6 +61,12 @@ const strategyJson = ref(JSON.stringify({
 const strategyValidation = ref<any>()
 const strategySaving = ref(false)
 const analysisStrategyId = ref<number>()
+const strategyVersions = ref<any[]>([])
+const strategyAudit = ref<any[]>([])
+const strategySimulation = ref<any>()
+const strategyDiff = ref<any[]>([])
+const strategyFromVersion = ref<number>()
+const strategyToVersion = ref<number>()
 
 function logout() {
   localStorage.removeItem('accessToken')
@@ -81,10 +87,20 @@ async function openAnalysis() {
 }
 
 async function selectStrategy(item: any) {
-  selectedStrategy.value = (await api.get(`/strategies/${item.id}`)).data.data
+  const [detail, versions, audit] = await Promise.all([
+    api.get(`/strategies/${item.id}`), api.get(`/strategies/${item.id}/versions`),
+    api.get(`/strategies/${item.id}/audit`),
+  ])
+  selectedStrategy.value = detail.data.data
+  strategyVersions.value = versions.data.data
+  strategyAudit.value = audit.data.data
   strategyName.value = selectedStrategy.value.name
   strategyJson.value = JSON.stringify(selectedStrategy.value.draftJson, null, 2)
   strategyValidation.value = undefined
+  strategySimulation.value = undefined
+  strategyDiff.value = []
+  strategyToVersion.value = strategyVersions.value[0]?.versionNo
+  strategyFromVersion.value = strategyVersions.value[1]?.versionNo
 }
 
 function parseStrategyConfig() {
@@ -117,6 +133,7 @@ async function publishStrategy() {
   try {
     const version = (await api.post(`/strategies/${selectedStrategy.value.id}/publish`)).data.data
     await loadStrategies()
+    await selectStrategy(selectedStrategy.value)
     ElMessage.success(`策略 v${version.versionNo} 已发布`)
   } catch { ElMessage.error('发布失败，请先检查策略校验结果') }
 }
@@ -125,6 +142,34 @@ function newStrategy() {
   selectedStrategy.value = undefined
   strategyName.value = '新策略'
   strategyValidation.value = undefined
+  strategyVersions.value = []
+  strategyAudit.value = []
+  strategySimulation.value = undefined
+  strategyDiff.value = []
+}
+
+async function simulateStrategy() {
+  if (!selectedStrategy.value || !selected.value) return ElMessage.warning('请先选择策略和标的')
+  strategySimulation.value = (await api.post(`/strategies/${selectedStrategy.value.id}/simulate`, undefined,
+    { params: { symbol: selected.value.symbol } })).data.data
+  strategyAudit.value = (await api.get(`/strategies/${selectedStrategy.value.id}/audit`)).data.data
+  ElMessage.success('草稿模拟运行完成，未写入正式分析历史')
+}
+
+async function compareStrategyVersions() {
+  if (!selectedStrategy.value || strategyFromVersion.value == null || strategyToVersion.value == null) return
+  strategyDiff.value = (await api.get(`/strategies/${selectedStrategy.value.id}/diff`, {
+    params: { fromVersion: strategyFromVersion.value, toVersion: strategyToVersion.value },
+  })).data.data
+}
+
+async function rollbackStrategy(version: number) {
+  if (!selectedStrategy.value) return
+  await ElMessageBox.confirm(`将 v${version} 复制并发布为新版本，历史版本不会被修改。`, '确认回滚')
+  const result = (await api.post(`/strategies/${selectedStrategy.value.id}/versions/${version}/rollback`)).data.data
+  await loadStrategies()
+  await selectStrategy(selectedStrategy.value)
+  ElMessage.success(`已基于 v${version} 发布 v${result.versionNo}`)
 }
 
 async function loadWatchlist() {
@@ -588,7 +633,12 @@ onMounted(async () => {
         <section class="analysis-actions"><div><h2>策略与规则配置</h2><p>草稿可编辑，发布版本不可变；规则仅允许白名单结构化 DSL</p></div><el-button @click="newStrategy">新建策略</el-button></section>
         <section class="strategy-workspace">
           <aside class="history-card strategy-list"><h3>我的策略</h3><p v-if="!strategies.length" class="empty">暂无策略</p><button v-for="item in strategies" :key="item.id" :class="{ active: selectedStrategy?.id === item.id }" @click="selectStrategy(item)"><b>{{ item.name }}</b><small>{{ item.strategyKey }} · v{{ item.latestVersion }} · {{ item.status }}</small></button></aside>
-          <article class="history-card strategy-editor"><el-input v-model="strategyName" placeholder="策略名称"/><el-input v-model="strategyJson" type="textarea" :rows="22" spellcheck="false"/><div class="strategy-actions"><el-button type="primary" :loading="strategySaving" @click="saveStrategy">保存草稿</el-button><el-button :disabled="!selectedStrategy" @click="validateStrategy">校验 DSL</el-button><el-button type="success" :disabled="!selectedStrategy" @click="publishStrategy">发布新版本</el-button></div><el-alert v-if="strategyValidation" :type="strategyValidation.valid ? 'success' : 'error'" :title="strategyValidation.valid ? '配置校验通过' : `校验失败：${strategyValidation.errors.join('；')}`" :closable="false"/></article>
+          <article class="history-card strategy-editor"><el-input v-model="strategyName" placeholder="策略名称"/><el-input v-model="strategyJson" type="textarea" :rows="22" spellcheck="false"/><div class="strategy-actions"><el-button type="primary" :loading="strategySaving" @click="saveStrategy">保存草稿</el-button><el-button :disabled="!selectedStrategy" @click="validateStrategy">校验 DSL</el-button><el-button :disabled="!selectedStrategy || !selected" @click="simulateStrategy">模拟 {{ selected?.name }}</el-button><el-button type="success" :disabled="!selectedStrategy" @click="publishStrategy">发布新版本</el-button></div><el-alert v-if="strategyValidation" :type="strategyValidation.valid ? 'success' : 'error'" :title="strategyValidation.valid ? '配置校验通过' : `校验失败：${strategyValidation.errors.join('；')}`" :closable="false"/><div v-if="strategySimulation" class="strategy-simulation"><b>模拟结果：{{ strategySimulation.status }} · {{ strategySimulation.permission }}</b><span>评分 {{ strategySimulation.score }} · 仓位上限 {{ strategySimulation.positionLimitPct ?? '无' }}</span><small>规则命中 {{ strategySimulation.riskAdjustments?.length || 0 }} 项，结果未写入正式分析历史</small></div></article>
+        </section>
+        <section v-if="selectedStrategy" class="strategy-meta-grid">
+          <article class="history-card"><h3>发布版本</h3><p v-if="!strategyVersions.length" class="empty">尚未发布版本</p><div v-for="version in strategyVersions" :key="version.id" class="strategy-version-row"><span><b>v{{ version.versionNo }}</b><small>{{ version.publishedAt }} · {{ version.configHash.slice(0, 12) }}</small></span><el-button size="small" @click="rollbackStrategy(version.versionNo)">回滚到此版本</el-button></div></article>
+          <article class="history-card"><h3>版本差异</h3><div class="strategy-diff-select"><el-select v-model="strategyFromVersion" placeholder="起始版本"><el-option v-for="version in strategyVersions" :key="`from-${version.id}`" :label="`v${version.versionNo}`" :value="version.versionNo"/></el-select><span>→</span><el-select v-model="strategyToVersion" placeholder="目标版本"><el-option v-for="version in strategyVersions" :key="`to-${version.id}`" :label="`v${version.versionNo}`" :value="version.versionNo"/></el-select><el-button :disabled="strategyFromVersion == null || strategyToVersion == null" @click="compareStrategyVersions">比较</el-button></div><p v-if="!strategyDiff.length" class="empty">选择两个版本查看结构化字段变化</p><div v-for="change in strategyDiff" :key="change.path" class="strategy-change"><b>{{ change.path }}</b><small>{{ JSON.stringify(change.before) }} → {{ JSON.stringify(change.after) }}</small></div></article>
+          <article class="history-card strategy-audit"><h3>审计日志</h3><p v-if="!strategyAudit.length" class="empty">暂无审计记录</p><div v-for="entry in strategyAudit" :key="entry.id"><b>{{ entry.action }}</b><span>{{ entry.createdAt }}</span><small>{{ JSON.stringify(entry.detailsJson) }}</small></div></article>
         </section>
         <section class="notice"><b>安全边界</b><span>禁止执行 Python、JavaScript、SQL 或动态表达式；已发布配置以内容哈希固定，后续修改将创建新版本。</span></section>
       </template>
