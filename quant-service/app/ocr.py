@@ -66,6 +66,7 @@ class TradeScreenshotParser:
         overall = round(min(required_confidences + [max(field_confidence["symbol"], field_confidence["name"])]), 4)
         auto_save = complete and overall >= 0.85 and "TRADE_DETAIL" in page_types
         return {
+            "documentType": "TRADE_DETAIL",
             "status": "READY" if auto_save else "NEEDS_CONFIRMATION",
             "autoSaveEligible": auto_save,
             "confidence": overall,
@@ -175,12 +176,84 @@ class TradeScreenshotParser:
         return warnings
 
 
+class HoldingScreenshotParser:
+    """解析券商持仓表格；每个证券代码所在行对应一条持仓，不推导成交记录。"""
+
+    COLUMNS = {
+        "symbol": "证券代码", "name": "证券名称", "quantity": "持仓数量",
+        "availableQuantity": "可用数量", "frozenQuantity": "冻结数量",
+        "costPrice": "参考成本价", "currentPrice": "当前价", "profitLoss": "浮动盈亏",
+        "profitLossPct": "盈亏比例", "marketValue": "最新市值", "positionPct": "仓位占比",
+    }
+    REQUIRED = ("symbol", "name", "quantity", "costPrice", "currentPrice", "marketValue")
+
+    def parse(self, pages: Sequence[List[OcrLine]]) -> Dict[str, Any]:
+        items = []
+        confidences = []
+        for page in pages:
+            headers = self._headers(page)
+            if not all(key in headers for key in self.REQUIRED):
+                continue
+            header_y = max(line.y for line in headers.values())
+            code_lines = [line for line in page if line.y > header_y and re.fullmatch(r"\d{6}", line.text.strip())]
+            for code_line in sorted(code_lines, key=lambda line: line.y):
+                row = self._row(page, headers, code_line)
+                if row:
+                    items.append(row[0])
+                    confidences.extend(row[1])
+        complete = bool(items) and all(all(item.get(field) is not None for field in self.REQUIRED) for item in items)
+        confidence = round(min(confidences), 4) if confidences else 0.0
+        return {
+            "documentType": "HOLDING_SNAPSHOT",
+            "status": "READY" if complete else "NEEDS_CONFIRMATION",
+            "autoSaveEligible": complete and confidence >= 0.80,
+            "confidence": confidence,
+            "fields": {"capturedAt": None, "positions": items},
+            "fieldConfidence": {},
+            "warnings": ["持仓截图不包含逐笔成交时间和手续费，请手工补充或上传成交明细"],
+        }
+
+    def _headers(self, lines: Sequence[OcrLine]) -> Dict[str, OcrLine]:
+        found = {}
+        for key, label in self.COLUMNS.items():
+            match = next((line for line in lines if label in line.text.replace(" ", "")), None)
+            if match:
+                found[key] = match
+        return found
+
+    def _row(self, lines: Sequence[OcrLine], headers: Dict[str, OcrLine], code_line: OcrLine):
+        ordered_headers = sorted(headers.items(), key=lambda entry: entry[1].x)
+        centers = [entry[1].x for entry in ordered_headers]
+        boundaries = [-float("inf")] + [(a + b) / 2 for a, b in zip(centers, centers[1:])] + [float("inf")]
+        row_lines = [line for line in lines if abs(line.y - code_line.y) < 18]
+        item: Dict[str, Optional[str]] = {}
+        confidence = []
+        numeric_fields = set(self.COLUMNS) - {"symbol", "name"}
+        for index, (key, _) in enumerate(ordered_headers):
+            candidates = [line for line in row_lines if boundaries[index] <= line.x < boundaries[index + 1]]
+            if not candidates:
+                item[key] = None
+                continue
+            value_line = min(candidates, key=lambda line: abs(line.x - centers[index]))
+            value = value_line.text.strip().replace(",", "").replace("%", "")
+            if key == "symbol":
+                value = value if re.fullmatch(r"\d{6}", value) else None
+            elif key in numeric_fields:
+                match = re.search(r"-?\d+(?:\.\d+)?", value)
+                value = match.group() if match else None
+            item[key] = value
+            if value is not None and key in self.REQUIRED:
+                confidence.append(value_line.confidence)
+        return (item, confidence) if item.get("symbol") else None
+
+
 class ScreenshotOcrService:
     """调用跨平台 OCR 模型，并立即丢弃非白名单原始文本。"""
 
     def __init__(self):
         self.engine = RapidOCR()
         self.parser = TradeScreenshotParser()
+        self.holding_parser = HoldingScreenshotParser()
 
     def recognize(self, images: Sequence[bytes]) -> Dict[str, Any]:
         pages: List[List[OcrLine]] = []
@@ -195,4 +268,7 @@ class ScreenshotOcrService:
                     y=min(point[1] for point in box),
                 ))
             pages.append(page)
+        normalized = " ".join(line.text.replace(" ", "") for page in pages for line in page)
+        if all(label in normalized for label in ("证券代码", "证券名称", "持仓数量", "参考成本价")):
+            return self.holding_parser.parse(pages)
         return self.parser.parse(pages)

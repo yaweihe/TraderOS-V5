@@ -27,6 +27,9 @@ const recordForm = reactive({ side: 'BUY', price: '', quantity: '', fee: 0, note
 const screenshotFiles = ref<any[]>([])
 const importResult = ref<any>()
 const importing = ref(false)
+const holdingFiles = ref<any[]>([])
+const holdingImportResult = ref<any>()
+const holdingImporting = ref(false)
 
 function logout() {
   localStorage.removeItem('accessToken')
@@ -131,6 +134,24 @@ async function confirmImport() {
   ElMessage.success('识别结果已确认并保存')
 }
 
+async function importHoldingSnapshot() {
+  const file = holdingFiles.value[0]?.raw
+  if (!file) return ElMessage.warning('请选择持仓截图')
+  const form = new FormData()
+  form.append('file', file)
+  holdingImporting.value = true
+  try {
+    const response = await api.post('/holding-snapshots/imports', form)
+    holdingImportResult.value = response.data.data
+    holdingFiles.value = []
+    if (holdingImportResult.value.status === 'DUPLICATE') ElMessage.info('这张持仓截图已经导入过')
+    else ElMessage.success(`持仓快照已保存，共识别 ${holdingImportResult.value.positionCount} 项持仓`)
+  } catch (error: any) {
+    if (error.response?.status === 422) ElMessage.warning('未能完整识别持仓表格，请确认截图包含表头和完整持仓行')
+    else ElMessage.error('持仓截图识别失败，请稍后重试')
+  } finally { holdingImporting.value = false }
+}
+
 onMounted(async () => {
   const response = await api.get('/watchlist')
   stocks.value = response.data.data
@@ -210,6 +231,18 @@ onMounted(async () => {
             </el-form>
             <el-alert v-for="warning in importResult.warnings" :key="warning" :title="warning" type="warning" :closable="false"/>
             <el-button v-if="importResult.status === 'NEEDS_CONFIRMATION'" type="warning" @click="confirmImport">确认字段并保存</el-button>
+          </div>
+        </section>
+        <section class="upload-card">
+          <div><h3>上传持仓快照</h3><p>识别券商持仓表格并保存当前仓位，不会自动生成买卖成交。</p></div>
+          <el-upload v-model:file-list="holdingFiles" drag :limit="1" :auto-upload="false" accept="image/png,image/jpeg">
+            <div class="upload-copy">拖入持仓截图，或点击选择文件</div>
+            <template #tip><small>截图需包含证券代码、名称、持仓数量、成本价、当前价和市值表头</small></template>
+          </el-upload>
+          <el-button type="primary" :loading="holdingImporting" :disabled="!holdingFiles.length" @click="importHoldingSnapshot">识别并保存持仓</el-button>
+          <div v-if="holdingImportResult" class="ocr-result">
+            <div><b>{{ holdingImportResult.status === 'DUPLICATE' ? '已导入' : '持仓快照已保存' }}</b><span>{{ holdingImportResult.positionCount }} 项持仓</span></div>
+            <el-alert v-for="warning in holdingImportResult.warnings" :key="warning" :title="warning" type="warning" :closable="false"/>
           </div>
         </section>
         <section class="trade-stats"><article><small>成交笔数</small><strong>{{ stats.tradeCount }}</strong></article><article><small>买入成交金额</small><strong>{{ stats.buyAmount }}</strong></article><article><small>卖出成交金额</small><strong>{{ stats.sellAmount }}</strong></article><article><small>交易手续费合计</small><strong>{{ stats.totalFee }}</strong></article></section>

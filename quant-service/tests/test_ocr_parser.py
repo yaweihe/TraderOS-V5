@@ -1,6 +1,6 @@
 import unittest
 
-from app.ocr import OcrLine, TradeScreenshotParser
+from app.ocr import HoldingScreenshotParser, OcrLine, TradeScreenshotParser
 
 
 def line(text, confidence=0.97, x=20, y=20):
@@ -49,6 +49,31 @@ class TradeScreenshotParserTest(unittest.TestCase):
         result = TradeScreenshotParser().parse([trade])
         self.assertIsNone(result["fields"]["symbol"])
         self.assertEqual("光迅科技", result["fields"]["name"])
+
+
+class HoldingScreenshotParserTest(unittest.TestCase):
+    def test_multiple_holding_rows_are_parsed_without_creating_trades(self):
+        headers = [
+            line("证券代码", x=40, y=100), line("证券名称", x=140, y=100),
+            line("持仓数量", x=260, y=100), line("可用数量", x=350, y=100),
+            line("冻结数量", x=440, y=100), line("参考成本价", x=540, y=100),
+            line("当前价", x=640, y=100), line("浮动盈亏", x=740, y=100),
+            line("盈亏比例(%)", x=840, y=100), line("最新市值", x=940, y=100),
+            line("仓位占比(%)", x=1040, y=100),
+        ]
+        rows = [
+            line("002281", x=40, y=140), line("光迅科技", x=140, y=140),
+            line("200", x=260, y=140), line("200", x=350, y=140), line("0", x=440, y=140),
+            line("193.067", x=540, y=140), line("193.040", x=640, y=140),
+            line("-5.390", x=740, y=140), line("-0.01", x=840, y=140),
+            line("38608.00", x=940, y=140), line("10.16", x=1040, y=140),
+        ]
+        result = HoldingScreenshotParser().parse([headers + rows])
+        self.assertEqual("HOLDING_SNAPSHOT", result["documentType"])
+        self.assertTrue(result["autoSaveEligible"])
+        self.assertEqual(1, len(result["fields"]["positions"]))
+        self.assertEqual("002281", result["fields"]["positions"][0]["symbol"])
+        self.assertIn("逐笔成交时间和手续费", result["warnings"][0])
 
 
 if __name__ == "__main__":
