@@ -5,6 +5,7 @@ from .providers import FixtureProvider, ProviderUnavailable
 from .service import MarketDataService
 from .analysis import AnalysisEngine, AnalysisRequest, SAMPLE_STRATEGY, StrategySpec, validate_strategy
 from .ocr import ScreenshotOcrService
+from .review import DailyReviewEngine, DailyReviewFacts
 
 app = FastAPI(title="TraderOS Data Platform", version="5.0.0")
 service = MarketDataService([
@@ -13,6 +14,7 @@ service = MarketDataService([
 ])
 analysis_engine = AnalysisEngine(service)
 ocr_service = ScreenshotOcrService()
+review_engine = DailyReviewEngine()
 
 
 @app.get("/health")
@@ -78,3 +80,9 @@ async def recognize_trade_screenshots(files: list[UploadFile] = File(...)) -> di
             raise HTTPException(status_code=422, detail={"code": "INVALID_FILE_SIZE"})
         images.append(content)
     return ocr_service.recognize(images)
+
+
+@app.post("/internal/v1/review-tasks")
+async def create_review(request: DailyReviewFacts) -> dict:
+    """仅根据脱敏结构化事实生成可追溯的每日复盘。"""
+    return review_engine.generate(request)

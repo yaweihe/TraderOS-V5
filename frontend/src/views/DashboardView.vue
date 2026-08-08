@@ -16,7 +16,7 @@ const selected = ref<Stock>()
 const quote = ref<QuoteEnvelope>()
 const loading = ref(false)
 const chartEl = ref<HTMLDivElement>()
-const activePanel = ref<'market' | 'analysis' | 'trades'>('market')
+const activePanel = ref<'market' | 'analysis' | 'trades' | 'review'>('market')
 const analysis = ref<any>()
 const analysisHistory = ref<any[]>([])
 const plans = ref<any[]>([])
@@ -31,6 +31,10 @@ const holdingFiles = ref<any[]>([])
 const holdingImportResult = ref<any>()
 const holdingImporting = ref(false)
 const holdingSnapshots = ref<any[]>([])
+const reviewDate = ref(new Date().toISOString().slice(0, 10))
+const dailyReview = ref<any>()
+const reviewHistory = ref<any[]>([])
+const reviewLoading = ref(false)
 
 function logout() {
   localStorage.removeItem('accessToken')
@@ -91,7 +95,7 @@ async function createPlan() {
 }
 
 async function createRecord() {
-  // Phase 2 仅支持人工确认后的结构化录入，OCR 导入留到 Phase 3。
+  // 手工录入与 OCR 导入共享同一成交模型，便于统一统计和每日复盘。
   if (!selected.value || !recordForm.price || !recordForm.quantity) return ElMessage.warning('请填写成交价格和数量')
   await api.post('/trade-records', {
     stockId: selected.value.id, tradePlanId: null, ...recordForm,
@@ -158,12 +162,26 @@ async function loadHoldingSnapshots() {
   holdingSnapshots.value = (await api.get('/holding-snapshots')).data.data
 }
 
+async function generateDailyReview() {
+  reviewLoading.value = true
+  try {
+    dailyReview.value = (await api.post('/reviews/daily', null, { params: { date: reviewDate.value } })).data.data
+    reviewHistory.value = (await api.get('/reviews/daily/history')).data.data
+    ElMessage.success('每日复盘已生成并保存')
+  } finally { reviewLoading.value = false }
+}
+
+async function loadDailyReview(date: string) {
+  reviewDate.value = date
+  dailyReview.value = (await api.get('/reviews/daily', { params: { date } })).data.data
+}
+
 onMounted(async () => {
   const response = await api.get('/watchlist')
   stocks.value = response.data.data
   if (stocks.value.length) await loadStock(stocks.value[0])
   analysisHistory.value = (await api.get('/analyses')).data.data
-  await Promise.all([loadTrades(), loadHoldingSnapshots()])
+  await Promise.all([loadTrades(), loadHoldingSnapshots(), api.get('/reviews/daily/history').then(response => { reviewHistory.value = response.data.data })])
 })
 </script>
 
@@ -179,6 +197,7 @@ onMounted(async () => {
         <button :class="{ active: activePanel === 'market' }" @click="activePanel = 'market'">市场终端</button>
         <button :class="{ active: activePanel === 'analysis' }" @click="activePanel = 'analysis'">技术分析</button>
         <button :class="{ active: activePanel === 'trades' }" @click="activePanel = 'trades'">交易日志</button>
+        <button :class="{ active: activePanel === 'review' }" @click="activePanel = 'review'">每日复盘</button>
       </nav>
       <p class="nav-title">自选股票</p>
       <button v-for="stock in stocks" :key="stock.id" :class="['stock-row', { active: selected?.id === stock.id }]" @click="loadStock(stock)">
@@ -215,7 +234,7 @@ onMounted(async () => {
         <section class="notice"><b>说明</b><span>评分描述配置下的市场事实，不构成买卖建议或收益预测。</span></section>
       </template>
 
-      <template v-else>
+      <template v-else-if="activePanel === 'trades'">
         <section class="upload-card">
           <div><h3>上传当天交易截图</h3><p>支持同一笔交易的行情页和交易详情页，最多 4 张。高置信结果自动保存，其余需确认。</p></div>
           <el-upload v-model:file-list="screenshotFiles" drag multiple :limit="4" :auto-upload="false" accept="image/png,image/jpeg">
@@ -280,6 +299,25 @@ onMounted(async () => {
         </section>
         <section class="history-card"><h3>交易计划</h3><p v-if="!plans.length" class="empty">暂无计划</p><div v-for="item in plans" :key="item.id" class="history-row"><span>{{ item.name }} · {{ item.tradeType }}<small>{{ item.thesis }}</small></span><b>止损 {{ item.stopPrice }}</b><time>仓位 {{ item.plannedPositionPct }}%</time></div></section>
         <section class="history-card"><h3>成交记录</h3><p v-if="!records.length" class="empty">暂无成交</p><div v-for="item in records" :key="item.id" class="history-row"><span>{{ item.name }} <small>{{ item.side }}</small></span><b>{{ item.price }} × {{ item.quantity }}</b><time>{{ item.tradedAt }}</time></div></section>
+      </template>
+
+      <template v-else>
+        <section class="analysis-actions">
+          <div><h2>AI 每日复盘</h2><p>基于脱敏成交、计划、费用和持仓事实生成可追溯复盘</p></div>
+          <div><el-date-picker v-model="reviewDate" type="date" value-format="YYYY-MM-DD"/><el-button type="primary" :loading="reviewLoading" @click="generateDailyReview">生成复盘</el-button></div>
+        </section>
+        <template v-if="dailyReview">
+          <section class="metric-grid">
+            <article><label>成交笔数</label><strong>{{ dailyReview.inputFacts.tradeCount }}</strong><small>计划 {{ dailyReview.inputFacts.plannedTradeCount }} 笔</small></article>
+            <article><label>成交总额</label><strong>{{ dailyReview.result.metrics.turnover }}</strong><small>手续费率 {{ dailyReview.result.metrics.feeRate }}</small></article>
+            <article><label>持仓数量</label><strong>{{ dailyReview.inputFacts.holdingCount }}</strong><small>最近持仓快照</small></article>
+          </section>
+          <section class="history-card"><h3>复盘摘要</h3><p>{{ dailyReview.result.summary }}</p></section>
+          <section class="history-card"><h3>发现与归因</h3><div v-for="item in dailyReview.result.findings" :key="item.category + item.message" class="history-row"><span>{{ item.category }}<small>{{ item.factRefs.join(' · ') }}</small></span><b>{{ item.message }}</b><time>{{ item.level }}</time></div></section>
+          <section class="history-card"><h3>下一步改进</h3><p v-for="action in dailyReview.result.actions" :key="action">• {{ action }}</p></section>
+          <section class="notice"><b>可追溯信息</b><span>模型 {{ dailyReview.result.model }} · 提示版本 {{ dailyReview.result.promptVersion }}。{{ dailyReview.result.disclaimer }}</span></section>
+        </template>
+        <section class="history-card"><h3>历史复盘</h3><p v-if="!reviewHistory.length" class="empty">暂无复盘</p><div v-for="item in reviewHistory" :key="item.id" class="history-row" @click="loadDailyReview(item.reviewDate)"><span>{{ item.reviewDate }}<small>{{ item.model }}</small></span><b>{{ item.promptVersion }}</b><time>{{ item.updatedAt }}</time></div></section>
       </template>
     </main>
   </div>

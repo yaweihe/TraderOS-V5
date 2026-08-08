@@ -82,6 +82,17 @@ Phase 2 内置 `sma`、`rate_of_change`、`normalized_range` 插件和线性评�
 
 截图导入使用 RapidOCR 的本地 ONNX 模型，不把图片发送给第三方 OCR 服务。图片在内存中识别后丢弃，只保留 SHA-256 摘要、结构化字段与置信度；重复图片集合会被拒绝，低置信结果必须人工确认。
 
+## Phase 3 API
+
+- `POST /api/v1/holding-snapshots/imports`：识别并保存持仓快照
+- `GET /api/v1/holding-snapshots`：查询本人持仓快照历史
+- `POST /api/v1/reviews/daily?date=`：根据脱敏结构化事实生成并保存每日复盘
+- `GET /api/v1/reviews/daily?date=`：查询指定日期复盘
+- `GET /api/v1/reviews/daily/history`：查询最近复盘历史
+- `POST /internal/v1/review-tasks`：生成带模型、提示版本和事实引用的复盘结果
+
+当前默认复盘 Provider 为本地确定性引擎，不需要外部密钥；它用于验证事实汇总、纪律规则、版本追踪和持久化链路，不提供行情预测。后续接入大模型时必须继续使用脱敏事实契约，且不得把密钥、截图或其他用户数据写入日志。
+
 ## 安全说明
 
 - 不要提交 `.env`、真实行情密钥、Token、Cookie、交易截图或个人交易数据。

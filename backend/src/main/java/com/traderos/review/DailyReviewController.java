@@ -1,0 +1,146 @@
+package com.traderos.review;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.traderos.auth.UserPrincipal;
+import com.traderos.common.ApiResponse;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.http.HttpStatus;
+import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.jdbc.support.GeneratedKeyHolder;
+import org.springframework.security.core.annotation.AuthenticationPrincipal;
+import org.springframework.transaction.annotation.Transactional;
+import org.springframework.web.bind.annotation.*;
+import org.springframework.web.client.RestClient;
+import org.springframework.web.server.ResponseStatusException;
+
+import java.math.BigDecimal;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.util.HexFormat;
+import java.util.List;
+import java.util.Objects;
+
+/** 汇总脱敏交易事实、调用复盘引擎并保存可追溯的每日复盘。 */
+@RestController
+@RequestMapping("/api/v1/reviews/daily")
+public class DailyReviewController {
+    private final RestClient quant;
+    private final JdbcClient jdbc;
+    private final ObjectMapper mapper;
+
+    public DailyReviewController(RestClient.Builder builder, JdbcClient jdbc, ObjectMapper mapper,
+                                 @Value("${traderos.quant-base-url}") String baseUrl) {
+        this.quant = builder.baseUrl(baseUrl).build();
+        this.jdbc = jdbc;
+        this.mapper = mapper;
+    }
+
+    /** 同一日期重复生成时覆盖旧结果，输入事实和版本信息始终一同保存。 */
+    @PostMapping
+    @Transactional
+    public ApiResponse<ReviewView> generate(@AuthenticationPrincipal UserPrincipal user,
+                                             @RequestParam LocalDate date) {
+        ObjectNode facts = facts(user.id(), date);
+        JsonNode result;
+        try {
+            result = quant.post().uri("/internal/v1/review-tasks").body(facts).retrieve().body(JsonNode.class);
+        } catch (RuntimeException exception) {
+            throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "review engine unavailable", exception);
+        }
+        long id = save(user.id(), date, facts, Objects.requireNonNull(result));
+        return ApiResponse.ok(new ReviewView(id, date, facts, result, LocalDateTime.now()));
+    }
+
+    /** 查询指定日期的本人复盘；不生成新结果。 */
+    @GetMapping
+    public ApiResponse<ReviewView> get(@AuthenticationPrincipal UserPrincipal user,
+                                       @RequestParam LocalDate date) {
+        return ApiResponse.ok(jdbc.sql("select id,review_date,input_json,result_json,updated_at from daily_reviews " +
+                        "where user_id=:userId and review_date=:date")
+                .param("userId", user.id()).param("date", date)
+                .query((rs, rowNum) -> new ReviewView(rs.getLong("id"), rs.getDate("review_date").toLocalDate(),
+                        parse(rs.getString("input_json")), parse(rs.getString("result_json")),
+                        rs.getTimestamp("updated_at").toLocalDateTime()))
+                .optional().orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "daily review not found")));
+    }
+
+    /** 返回最近复盘摘要，便于页面历史查询。 */
+    @GetMapping("/history")
+    public ApiResponse<List<ReviewSummary>> history(@AuthenticationPrincipal UserPrincipal user,
+                                                     @RequestParam(defaultValue = "20") int limit) {
+        return ApiResponse.ok(jdbc.sql("select id,review_date,model,prompt_version,updated_at from daily_reviews " +
+                        "where user_id=:userId order by review_date desc limit :limit")
+                .param("userId", user.id()).param("limit", Math.max(1, Math.min(limit, 100)))
+                .query(ReviewSummary.class).list());
+    }
+
+    private ObjectNode facts(long userId, LocalDate date) {
+        LocalDateTime start = date.atStartOfDay();
+        LocalDateTime end = date.plusDays(1).atStartOfDay();
+        TradeFacts trades = jdbc.sql("select count(*) trade_count," +
+                        "coalesce(sum(case when side='BUY' then price*quantity else 0 end),0) buy_amount," +
+                        "coalesce(sum(case when side='SELL' then price*quantity else 0 end),0) sell_amount," +
+                        "coalesce(sum(fee),0) total_fee from trade_records " +
+                        "where user_id=:userId and traded_at>=:start and traded_at<:end")
+                .param("userId", userId).param("start", start).param("end", end).query(TradeFacts.class).single();
+        int planned = jdbc.sql("select count(*) from trade_plans where user_id=:userId and created_at>=:start and created_at<:end")
+                .param("userId", userId).param("start", start).param("end", end).query(Integer.class).single();
+        HoldingFacts holdings = latestHoldings(userId, end);
+        return mapper.createObjectNode().put("reviewDate", date.toString())
+                .put("tradeCount", trades.tradeCount()).put("buyAmount", trades.buyAmount())
+                .put("sellAmount", trades.sellAmount()).put("totalFee", trades.totalFee())
+                .put("plannedTradeCount", planned).put("holdingCount", holdings.holdingCount())
+                .put("holdingMarketValue", holdings.holdingMarketValue())
+                .put("holdingProfitLoss", holdings.holdingProfitLoss());
+    }
+
+    private HoldingFacts latestHoldings(long userId, LocalDateTime before) {
+        Long snapshotId = jdbc.sql("select id from holding_snapshots where user_id=:userId and captured_at<:before " +
+                        "order by captured_at desc limit 1")
+                .param("userId", userId).param("before", before).query(Long.class).optional().orElse(null);
+        if (snapshotId == null) return new HoldingFacts(0, BigDecimal.ZERO, BigDecimal.ZERO);
+        return jdbc.sql("select count(*) holding_count,coalesce(sum(market_value),0) holding_market_value," +
+                        "coalesce(sum(profit_loss),0) holding_profit_loss from holding_snapshot_items where snapshot_id=:id")
+                .param("id", snapshotId).query(HoldingFacts.class).single();
+    }
+
+    private long save(long userId, LocalDate date, JsonNode facts, JsonNode result) {
+        String inputHash = sha256(facts.toString());
+        Long existing = jdbc.sql("select id from daily_reviews where user_id=:userId and review_date=:date")
+                .param("userId", userId).param("date", date).query(Long.class).optional().orElse(null);
+        if (existing != null) {
+            jdbc.sql("update daily_reviews set model=:model,prompt_version=:prompt,input_hash=:hash,input_json=:input," +
+                            "result_json=:result where id=:id and user_id=:userId")
+                    .param("model", result.path("model").asText()).param("prompt", result.path("promptVersion").asText())
+                    .param("hash", inputHash).param("input", facts.toString()).param("result", result.toString())
+                    .param("id", existing).param("userId", userId).update();
+            return existing;
+        }
+        var keyHolder = new GeneratedKeyHolder();
+        jdbc.sql("insert into daily_reviews(user_id,review_date,model,prompt_version,input_hash,input_json,result_json) " +
+                        "values (:userId,:date,:model,:prompt,:hash,:input,:result)")
+                .param("userId", userId).param("date", date).param("model", result.path("model").asText())
+                .param("prompt", result.path("promptVersion").asText()).param("hash", inputHash)
+                .param("input", facts.toString()).param("result", result.toString()).update(keyHolder, "id");
+        return Objects.requireNonNull(keyHolder.getKey()).longValue();
+    }
+
+    private JsonNode parse(String value) {
+        try { return mapper.readTree(value); }
+        catch (Exception exception) { throw new ResponseStatusException(HttpStatus.INTERNAL_SERVER_ERROR, "invalid review data"); }
+    }
+
+    private static String sha256(String value) {
+        try { return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(value.getBytes(StandardCharsets.UTF_8))); }
+        catch (Exception exception) { throw new IllegalStateException("SHA-256 unavailable", exception); }
+    }
+
+    private record TradeFacts(long tradeCount, BigDecimal buyAmount, BigDecimal sellAmount, BigDecimal totalFee) {}
+    private record HoldingFacts(long holdingCount, BigDecimal holdingMarketValue, BigDecimal holdingProfitLoss) {}
+    public record ReviewView(long id, LocalDate reviewDate, JsonNode inputFacts, JsonNode result, LocalDateTime updatedAt) {}
+    public record ReviewSummary(long id, LocalDate reviewDate, String model, String promptVersion, LocalDateTime updatedAt) {}
+}
