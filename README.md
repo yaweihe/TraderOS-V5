@@ -57,6 +57,8 @@ mvn spring-boot:run
 
 - `POST /api/v1/auth/login`
 - `GET /api/v1/stocks?keyword=`
+- `POST /api/v1/stocks/sync`：从配置的 TDX 适配器同步全量 A 股主数据
+- `GET /api/v1/stocks/sync/latest`：查询最近一次主数据同步结果
 - `GET|POST|DELETE /api/v1/watchlist`
 - `GET /api/v1/market-data/{symbol}/quote`
 - `GET /api/v1/market-data/{symbol}/klines?period=1d&limit=60`
@@ -64,6 +66,8 @@ mvn spring-boot:run
 - `GET /internal/v1/market-data/{symbol}/klines`（量化服务内部接口）
 
 Fixture 主数据源会为 `000002` 模拟失败，以验证自动降级到第二数据源。响应中的 `evidence` 和 `quality` 会记录降级及质量信息。
+
+股票主数据同步通过 `TDX_BASE_URL` 指向独立的 `tdx-api` 服务，本地 Docker 默认使用 `http://host.docker.internal:8090`。同步会先校验完整结果，再批量更新；上游不可用或返回数量异常时保留现有主数据。该社区数据源适合本地研发，生产环境应换成具有明确授权和服务保障的数据源。
 
 ## Phase 2 API
 

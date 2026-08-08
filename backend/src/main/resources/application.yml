@@ -9,7 +9,7 @@ spring:
     locations: classpath:db/migration
 traderos:
   quant-base-url: ${QUANT_BASE_URL:http://localhost:8000}
+  tdx-base-url: ${TDX_BASE_URL:http://host.docker.internal:8090}
   jwt:
     secret: ${JWT_SECRET:YOUR_TOKEN_HERE_CHANGE_TO_AT_LEAST_32_CHARACTERS}
     expiry-seconds: 3600
-

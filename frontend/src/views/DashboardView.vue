@@ -42,6 +42,8 @@ const reviewLoading = ref(false)
 const watchlistDialogVisible = ref(false)
 const watchlistOptions = ref<Stock[]>([])
 const watchlistSearchId = ref<number>()
+const stockSyncing = ref(false)
+const stockSyncStatus = ref<any>()
 
 function logout() {
   localStorage.removeItem('accessToken')
@@ -54,11 +56,29 @@ async function loadWatchlist() {
 
 async function openWatchlistDialog() {
   watchlistDialogVisible.value = true
-  await searchWatchlistStocks('')
+  const [, latest] = await Promise.all([
+    searchWatchlistStocks(''),
+    api.get('/stocks/sync/latest'),
+  ])
+  stockSyncStatus.value = latest.data.data
 }
 
 async function searchWatchlistStocks(keyword: string) {
   watchlistOptions.value = (await api.get('/stocks', { params: { keyword } })).data.data
+}
+
+async function syncStockMaster() {
+  stockSyncing.value = true
+  try {
+    const response = await api.post('/stocks/sync')
+    stockSyncStatus.value = response.data.data
+    await searchWatchlistStocks('')
+    ElMessage.success(`已同步 ${response.data.data.fetchedCount} 只 A 股`)
+  } catch {
+    ElMessage.error('TDX 数据源暂不可用，现有股票主数据未受影响')
+  } finally {
+    stockSyncing.value = false
+  }
 }
 
 function isWatched(stockId: number) {
@@ -377,6 +397,10 @@ onMounted(async () => {
       </template>
     </main>
     <el-dialog v-model="watchlistDialogVisible" title="添加自选股票" width="520px">
+      <div class="stock-sync-bar">
+        <span>主数据：{{ stockSyncStatus?.status === 'SUCCESS' ? `${stockSyncStatus.fetchedCount} 只` : '尚未同步' }}</span>
+        <el-button size="small" :loading="stockSyncing" @click="syncStockMaster">同步全量 A 股</el-button>
+      </div>
       <el-select v-model="watchlistSearchId" filterable remote reserve-keyword :remote-method="searchWatchlistStocks" placeholder="输入证券代码或名称" style="width:100%">
         <el-option v-for="stock in watchlistOptions" :key="stock.id" :label="`${stock.name}（${stock.symbol}）`" :value="stock.id"/>
       </el-select>
