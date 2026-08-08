@@ -18,6 +18,8 @@ class CacheEntry(Generic[T]):
 
 
 class MarketDataService:
+    """统一行情访问入口，负责短期缓存、按优先级降级及质量证据生成。"""
+
     def __init__(self, providers: list[MarketDataProvider], ttl_seconds: int = 15):
         self.providers = providers
         self.ttl_seconds = ttl_seconds
@@ -35,6 +37,7 @@ class MarketDataService:
         cache_key: str,
         fetch: Callable[[MarketDataProvider], Awaitable[T]],
     ) -> DataEnvelope:
+        """依次尝试数据源；成功结果必须连同失败历史写入质量证据。"""
         cached = self.cache.get(cache_key)
         if cached and cached.expires_at > time.monotonic():
             return cached.value

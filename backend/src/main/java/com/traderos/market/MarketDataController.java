@@ -10,6 +10,7 @@ import org.springframework.web.server.ResponseStatusException;
 
 @RestController
 @RequestMapping("/api/v1/market-data")
+/** 面向 Web 的行情门面；供应商选择、缓存和质量计算均委托给量化服务。 */
 public class MarketDataController {
     private final RestClient client;
 
@@ -35,4 +36,3 @@ public class MarketDataController {
         }
     }
 }
-

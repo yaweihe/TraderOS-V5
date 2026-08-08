@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import * as echarts from 'echarts'
-import { nextTick, onMounted, ref } from 'vue'
+import { nextTick, onMounted, reactive, ref } from 'vue'
+import { ElMessage } from 'element-plus'
 import { api } from '../api'
 
 type Stock = { id: number; market: string; symbol: string; name: string }
@@ -15,6 +16,14 @@ const selected = ref<Stock>()
 const quote = ref<QuoteEnvelope>()
 const loading = ref(false)
 const chartEl = ref<HTMLDivElement>()
+const activePanel = ref<'market' | 'analysis' | 'trades'>('market')
+const analysis = ref<any>()
+const analysisHistory = ref<any[]>([])
+const plans = ref<any[]>([])
+const records = ref<any[]>([])
+const stats = ref({ tradeCount: 0, buyAmount: 0, sellAmount: 0, totalFee: 0 })
+const planForm = reactive({ tradeType: 'SWING', thesis: '', targetPrice: '', stopPrice: '', plannedPositionPct: 10 })
+const recordForm = reactive({ side: 'BUY', price: '', quantity: '', fee: 0, note: '' })
 
 function logout() {
   localStorage.removeItem('accessToken')
@@ -45,10 +54,52 @@ async function loadStock(stock: Stock) {
   }
 }
 
+async function runAnalysis() {
+  // 分析结果由后端持久化；前端只负责触发和展示解释链。
+  if (!selected.value) return
+  loading.value = true
+  try {
+    const response = await api.post(`/analyses/${selected.value.symbol}`)
+    analysis.value = response.data.data
+    analysisHistory.value = (await api.get('/analyses')).data.data
+    ElMessage.success('分析完成，结果已保存')
+  } finally { loading.value = false }
+}
+
+async function loadTrades() {
+  // 并行刷新计划、成交和聚合统计，三类数据均由服务端按用户隔离。
+  const [planResponse, recordResponse, statsResponse] = await Promise.all([
+    api.get('/trade-plans'), api.get('/trade-records'), api.get('/trade-records/stats'),
+  ])
+  plans.value = planResponse.data.data
+  records.value = recordResponse.data.data
+  stats.value = statsResponse.data.data
+}
+
+async function createPlan() {
+  if (!selected.value || !planForm.thesis || !planForm.stopPrice) return ElMessage.warning('请填写交易逻辑和止损价格')
+  await api.post('/trade-plans', { stockId: selected.value.id, analysisResultId: null, ...planForm })
+  planForm.thesis = ''; planForm.targetPrice = ''; planForm.stopPrice = ''
+  await loadTrades(); ElMessage.success('交易计划已创建')
+}
+
+async function createRecord() {
+  // Phase 2 仅支持人工确认后的结构化录入，OCR 导入留到 Phase 3。
+  if (!selected.value || !recordForm.price || !recordForm.quantity) return ElMessage.warning('请填写成交价格和数量')
+  await api.post('/trade-records', {
+    stockId: selected.value.id, tradePlanId: null, ...recordForm,
+    tradedAt: new Date().toISOString().slice(0, 19),
+  })
+  recordForm.price = ''; recordForm.quantity = ''; recordForm.note = ''
+  await loadTrades(); ElMessage.success('成交记录已保存')
+}
+
 onMounted(async () => {
   const response = await api.get('/watchlist')
   stocks.value = response.data.data
   if (stocks.value.length) await loadStock(stocks.value[0])
+  analysisHistory.value = (await api.get('/analyses')).data.data
+  await loadTrades()
 })
 </script>
 
@@ -60,6 +111,11 @@ onMounted(async () => {
       <button class="logout" @click="logout">退出</button>
     </header>
     <aside class="sidebar">
+      <nav class="module-nav">
+        <button :class="{ active: activePanel === 'market' }" @click="activePanel = 'market'">市场终端</button>
+        <button :class="{ active: activePanel === 'analysis' }" @click="activePanel = 'analysis'">技术分析</button>
+        <button :class="{ active: activePanel === 'trades' }" @click="activePanel = 'trades'">交易日志</button>
+      </nav>
       <p class="nav-title">自选股票</p>
       <button v-for="stock in stocks" :key="stock.id" :class="['stock-row', { active: selected?.id === stock.id }]" @click="loadStock(stock)">
         <span><b>{{ stock.name }}</b><small>{{ stock.symbol }}</small></span><i>›</i>
@@ -70,6 +126,7 @@ onMounted(async () => {
         <div><p class="eyebrow">MARKET OVERVIEW</p><h1>{{ selected?.name || '—' }} <small>{{ selected?.symbol }}</small></h1></div>
         <div v-if="quote" class="price"><strong>{{ quote.data.price }}</strong><span>+{{ quote.data.changePercent }}%</span></div>
       </section>
+      <template v-if="activePanel === 'market'">
       <section class="metric-grid">
         <article><label>市场权限</label><strong class="warning">观察</strong><small>Phase 1 尚未启用规则引擎</small></article>
         <article><label>数据质量</label><strong>{{ quote ? Math.round(quote.quality.overall * 100) : 0 }}%</strong><small>{{ quote?.quality.decisionAllowed ? '数据可用于分析' : '数据不足' }}</small></article>
@@ -77,6 +134,32 @@ onMounted(async () => {
       </section>
       <section class="chart-card"><div class="card-title"><b>价格走势</b><span>日线 · 60</span></div><div ref="chartEl" class="chart"></div></section>
       <section class="notice"><b>风险提示</b><span>当前展示 fixture 模拟行情，仅用于系统验收，不构成任何投资建议。</span></section>
+      </template>
+
+      <template v-else-if="activePanel === 'analysis'">
+        <section class="analysis-actions">
+          <div><h2>可配置技术分析</h2><p>多周期指标、维度评分与完整解释轨迹</p></div>
+          <el-button type="primary" :loading="loading" @click="runAnalysis">分析 {{ selected?.name }}</el-button>
+        </section>
+        <section v-if="analysis" class="analysis-result">
+          <article class="score-orb"><small>综合评分</small><strong>{{ analysis.score }}</strong><span>{{ analysis.rating }} · 置信度 {{ Math.round(analysis.confidence * 100) }}%</span></article>
+          <div class="dimension-list"><div v-for="item in analysis.dimensions" :key="item.id"><span>{{ item.id }}</span><el-progress :percentage="item.score" /></div></div>
+          <div class="timeframes"><article v-for="item in analysis.multiTimeframe" :key="item.timeframe"><b>{{ item.timeframe }}</b><span :class="item.trend.toLowerCase()">{{ item.trend }}</span><small>{{ (item.strength * 100).toFixed(2) }}%</small></article></div>
+          <details><summary>查看指标解释轨迹（{{ analysis.explanation.length }}项）</summary><pre>{{ JSON.stringify(analysis.explanation, null, 2) }}</pre></details>
+        </section>
+        <section class="history-card"><h3>最近分析</h3><p v-if="!analysisHistory.length" class="empty">暂无记录</p><div v-for="item in analysisHistory" :key="item.id" class="history-row"><span>{{ item.name }} <small>{{ item.symbol }}</small></span><b>{{ item.decimalScore ?? '—' }} / {{ item.rating ?? '—' }}</b><time>{{ item.createdAt }}</time></div></section>
+        <section class="notice"><b>说明</b><span>评分描述配置下的市场事实，不构成买卖建议或收益预测。</span></section>
+      </template>
+
+      <template v-else>
+        <section class="trade-stats"><article><small>成交笔数</small><strong>{{ stats.tradeCount }}</strong></article><article><small>买入金额</small><strong>{{ stats.buyAmount }}</strong></article><article><small>卖出金额</small><strong>{{ stats.sellAmount }}</strong></article><article><small>累计费用</small><strong>{{ stats.totalFee }}</strong></article></section>
+        <section class="trade-grid">
+          <article class="form-card"><h3>新建交易计划 · {{ selected?.name }}</h3><el-select v-model="planForm.tradeType"><el-option label="波段" value="SWING"/><el-option label="趋势" value="TREND"/><el-option label="低吸" value="PULLBACK"/></el-select><el-input v-model="planForm.thesis" type="textarea" :rows="3" placeholder="交易逻辑"/><el-input v-model="planForm.targetPrice" placeholder="目标价格（可选）"/><el-input v-model="planForm.stopPrice" placeholder="止损价格"/><el-input-number v-model="planForm.plannedPositionPct" :min="0.01" :max="100"/><el-button type="primary" @click="createPlan">保存计划</el-button></article>
+          <article class="form-card"><h3>手工成交记录 · {{ selected?.name }}</h3><el-radio-group v-model="recordForm.side"><el-radio-button value="BUY">买入</el-radio-button><el-radio-button value="SELL">卖出</el-radio-button></el-radio-group><el-input v-model="recordForm.price" placeholder="成交价格"/><el-input v-model="recordForm.quantity" placeholder="成交数量"/><el-input-number v-model="recordForm.fee" :min="0"/><el-input v-model="recordForm.note" placeholder="备注（可选）"/><el-button type="primary" @click="createRecord">保存成交</el-button></article>
+        </section>
+        <section class="history-card"><h3>交易计划</h3><p v-if="!plans.length" class="empty">暂无计划</p><div v-for="item in plans" :key="item.id" class="history-row"><span>{{ item.name }} · {{ item.tradeType }}<small>{{ item.thesis }}</small></span><b>止损 {{ item.stopPrice }}</b><time>仓位 {{ item.plannedPositionPct }}%</time></div></section>
+        <section class="history-card"><h3>成交记录</h3><p v-if="!records.length" class="empty">暂无成交</p><div v-for="item in records" :key="item.id" class="history-row"><span>{{ item.name }} <small>{{ item.side }}</small></span><b>{{ item.price }} × {{ item.quantity }}</b><time>{{ item.tradedAt }}</time></div></section>
+      </template>
     </main>
   </div>
 </template>

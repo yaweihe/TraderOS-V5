@@ -3,12 +3,14 @@ from fastapi import FastAPI, HTTPException, Query
 from .models import DataEnvelope, Period
 from .providers import FixtureProvider, ProviderUnavailable
 from .service import MarketDataService
+from .analysis import AnalysisEngine, AnalysisRequest, SAMPLE_STRATEGY, StrategySpec, validate_strategy
 
 app = FastAPI(title="TraderOS Data Platform", version="5.0.0")
 service = MarketDataService([
     FixtureProvider("fixture-primary", fail_symbols={"000002"}),
     FixtureProvider("fixture-secondary"),
 ])
+analysis_engine = AnalysisEngine(service)
 
 
 @app.get("/health")
@@ -35,3 +37,26 @@ async def klines(
     except ProviderUnavailable as exc:
         raise HTTPException(status_code=503, detail={"code": "UPSTREAM_UNAVAILABLE"}) from exc
 
+
+@app.get("/internal/v1/engine/capabilities")
+async def capabilities() -> dict:
+    return {"plugins": ["sma", "rate_of_change", "normalized_range"], "engineVersion": "5.0.0-phase2"}
+
+
+@app.get("/internal/v1/strategies/sample")
+async def sample_strategy() -> StrategySpec:
+    return SAMPLE_STRATEGY
+
+
+@app.post("/internal/v1/configs/validate")
+async def validate_config(strategy: StrategySpec) -> dict:
+    errors = validate_strategy(strategy)
+    return {"valid": not errors, "errors": errors}
+
+
+@app.post("/internal/v1/analyses")
+async def analyze(request: AnalysisRequest) -> dict:
+    try:
+        return await analysis_engine.analyze(request)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail={"code": "INVALID_STRATEGY", "message": str(exc)}) from exc

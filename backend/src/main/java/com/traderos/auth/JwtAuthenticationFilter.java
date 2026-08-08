@@ -13,12 +13,14 @@ import java.io.IOException;
 import java.util.List;
 
 @Component
+/** 从 Bearer Token 恢复用户身份；无效令牌保持匿名并交由安全链统一拒绝。 */
 public class JwtAuthenticationFilter extends OncePerRequestFilter {
     private final JwtService jwtService;
 
     public JwtAuthenticationFilter(JwtService jwtService) { this.jwtService = jwtService; }
 
     @Override
+    /** 每个请求最多解析一次令牌，且不把解析失败原因暴露给客户端。 */
     protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response, FilterChain chain)
             throws ServletException, IOException {
         String header = request.getHeader("Authorization");
@@ -34,4 +36,3 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
         chain.doFilter(request, response);
     }
 }
-

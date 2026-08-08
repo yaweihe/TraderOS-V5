@@ -11,6 +11,7 @@ import java.time.Instant;
 import java.util.Date;
 
 @Service
+/** 签发并校验仅包含用户身份的短期访问令牌，不在令牌中保存业务数据。 */
 public class JwtService {
     private final SecretKey key;
     private final long expirySeconds;
@@ -33,4 +34,3 @@ public class JwtService {
         return new UserPrincipal(Long.parseLong(claims.getSubject()), claims.get("username", String.class));
     }
 }
-

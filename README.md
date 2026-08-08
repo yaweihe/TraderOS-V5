@@ -1,6 +1,6 @@
 # TraderOS V5.0
 
-AI 个人职业交易操作系统。Phase 1 提供登录、A 股主数据、自选列表、Dashboard，以及带数据来源、自动降级和质量评分的统一行情接口。
+AI 个人职业交易操作系统。Phase 2 已提供登录、A 股主数据、自选列表、统一行情、可配置技术分析、交易计划和手工成交日志。
 
 > 当前行情全部来自确定性 fixture，仅用于开发验收。系统输出不构成投资建议。
 
@@ -65,9 +65,21 @@ mvn spring-boot:run
 
 Fixture 主数据源会为 `000002` 模拟失败，以验证自动降级到第二数据源。响应中的 `evidence` 和 `quality` 会记录降级及质量信息。
 
+## Phase 2 API
+
+- `POST /api/v1/analyses/{symbol}`：运行当前发布的示例策略并保存结果
+- `GET /api/v1/analyses`：查询当前用户的分析历史
+- `POST|GET /api/v1/trade-plans`：创建和查询交易计划
+- `POST|GET /api/v1/trade-records`：创建和查询手工成交记录
+- `GET /api/v1/trade-records/stats`：成交次数、买卖金额和费用摘要
+- `GET /internal/v1/engine/capabilities`：查询量化插件能力
+- `POST /internal/v1/configs/validate`：校验指标引用、插件和依赖 DAG
+- `POST /internal/v1/analyses`：执行配置快照
+
+Phase 2 内置 `sma`、`rate_of_change`、`normalized_range` 插件和线性评分变换。示例策略仅用于验证配置执行框架，不来源于参考附件，也不构成交易建议。策略管理和规则 DSL 发布界面属于 Phase 4。
+
 ## 安全说明
 
 - 不要提交 `.env`、真实行情密钥、Token、Cookie、交易截图或个人交易数据。
 - Java 后端是唯一面向浏览器的业务 API；量化服务的 `/internal` 接口在生产环境不得直接暴露公网。
 - Phase 1 的内存缓存将在后续替换为 Redis 适配器；其接口和质量证据模型保持不变。
-
