@@ -53,8 +53,10 @@ public class TradeImportController {
         validateFiles(files);
         String batchHash = batchHash(files);
         Optional<ExistingImport> existing = findExistingImport(user.id(), batchHash);
-        if (existing.filter(row -> row.parserVersion() >= OCR_PARSER_VERSION).isPresent())
-            return ApiResponse.ok(existing.get().asDuplicate(recordIds(existing.get().id())));
+        List<Long> existingRecordIds = existing.map(row -> recordIds(row.id())).orElseGet(ArrayList::new);
+        if (existing.filter(row -> row.parserVersion() >= OCR_PARSER_VERSION && row.completed())
+                .isPresent() && !existingRecordIds.isEmpty())
+            return ApiResponse.ok(existing.get().asDuplicate(existingRecordIds));
         JsonNode recognized = recognize(files);
         JsonNode fields = recognized.path("fields");
         List<JsonNode> trades = recognized.path("trades").isArray()
@@ -72,7 +74,7 @@ public class TradeImportController {
         long importId = existing.map(ExistingImport::id)
                 .orElseGet(() -> insertImport(user.id(), status, recognized, files, batchHash));
         if (existing.isPresent()) updateImport(importId, status, recognized);
-        List<Long> recordIds = existing.map(row -> recordIds(row.id())).orElseGet(ArrayList::new);
+        List<Long> recordIds = existingRecordIds;
         if (eligible) {
             for (int index = 0; index < trades.size(); index++) {
                 JsonNode trade = trades.get(index);
@@ -162,11 +164,11 @@ public class TradeImportController {
 
     /** 相同截图重复提交时返回原导入结果，避免重复 OCR 和重复记账。 */
     private Optional<ExistingImport> findExistingImport(long userId, String batchHash) {
-        return jdbc.sql("select id,confidence,fields_json,warnings_json,trade_record_id,parser_version from trade_imports " +
+        return jdbc.sql("select id,status,confidence,fields_json,warnings_json,trade_record_id,parser_version from trade_imports " +
                         "where user_id=:userId and batch_hash=:batchHash")
                 .param("userId", userId).param("batchHash", batchHash)
                 .query((rs, rowNum) -> new ExistingImport(
-                        rs.getLong("id"), rs.getInt("parser_version"), rs.getBigDecimal("confidence"),
+                        rs.getLong("id"), rs.getString("status"), rs.getInt("parser_version"), rs.getBigDecimal("confidence"),
                         parseJson(rs.getString("fields_json")), mapper.createObjectNode(),
                         parseJson(rs.getString("warnings_json")), (Long) rs.getObject("trade_record_id")))
                 .optional();
@@ -304,8 +306,10 @@ public class TradeImportController {
     public record ImportResult(long importId, String status, BigDecimal confidence, JsonNode fields, JsonNode trades,
                                JsonNode fieldConfidence, JsonNode warnings, Long tradeRecordId,
                                List<Long> tradeRecordIds) {}
-    private record ExistingImport(long id, int parserVersion, BigDecimal confidence, JsonNode fields,
+    private record ExistingImport(long id, String status, int parserVersion, BigDecimal confidence, JsonNode fields,
                                   JsonNode fieldConfidence, JsonNode warnings, Long tradeRecordId) {
+        boolean completed() { return "AUTO_SAVED".equals(status) || "CONFIRMED".equals(status); }
+
         ImportResult asDuplicate(List<Long> recordIds) {
             return new ImportResult(id, "DUPLICATE", confidence, fields,
                     com.fasterxml.jackson.databind.node.JsonNodeFactory.instance.arrayNode(), fieldConfidence, warnings,
