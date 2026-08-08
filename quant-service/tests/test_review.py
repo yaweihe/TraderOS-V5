@@ -14,7 +14,7 @@ class DailyReviewEngineTest(unittest.TestCase):
         self.assertEqual("COMPLETED", result["status"])
         self.assertTrue(any(item["category"] == "纪律" for item in result["findings"]))
         self.assertIn("tradeCount", result["factRefs"])
-        self.assertEqual("daily-review-v2", result["promptVersion"])
+        self.assertEqual("daily-review-v3", result["promptVersion"])
 
     def test_same_facts_produce_same_review(self):
         facts = DailyReviewFacts(reviewDate="2026-08-08", tradeCount=0, buyAmount=0, sellAmount=0,
@@ -76,6 +76,27 @@ class DailyReviewEngineTest(unittest.TestCase):
         self.assertEqual("2.2923", timing["accountPositionPct"])
         self.assertEqual("4.7600", timing["snapshotPositionPct"])
         self.assertEqual("PLAN_EXCEEDED", timing["positionLabel"])
+        finding = next(item for item in result["findings"] if item["category"] == "仓位")
+        self.assertEqual(1, len(finding["details"]))
+        self.assertEqual("300759", finding["details"][0]["symbol"])
+        self.assertEqual("PLAN_EXCEEDED", finding["details"][0]["positionLabel"])
+
+    def test_position_thresholds_only_warn_above_thirty_percent(self):
+        moderate = ReviewTrade(symbol="002281", name="示例一", side="BUY", price="10", quantity=100,
+                               fee="5", tradedAt="2026-08-07T10:00:00", amount="1000",
+                               accountPositionPct="10.1563", snapshotPositionPct="10.16")
+        overweight = ReviewTrade(symbol="002282", name="示例二", side="BUY", price="31", quantity=100,
+                                 fee="5", tradedAt="2026-08-07T11:00:00", amount="3100",
+                                 accountPositionPct="31", snapshotPositionPct="31")
+        facts = DailyReviewFacts(reviewDate="2026-08-07", tradeCount=2, buyAmount="4100", sellAmount=0,
+                                 totalFee="10", plannedTradeCount=0, holdingCount=2,
+                                 holdingMarketValue="4100", holdingProfitLoss=0,
+                                 trades=[moderate, overweight])
+        result = DailyReviewEngine().generate(facts)
+        self.assertEqual("MODERATE_POSITION", result["timingAnalysis"][0]["positionLabel"])
+        self.assertEqual("OVERWEIGHT_TRADE", result["timingAnalysis"][1]["positionLabel"])
+        position_finding = next(item for item in result["findings"] if item["category"] == "仓位")
+        self.assertEqual(["002282"], [item["symbol"] for item in position_finding["details"]])
 
     def test_screenshot_trade_sequence_keeps_local_times_and_reverse_t_order(self):
         trades = [

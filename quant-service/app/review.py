@@ -61,7 +61,7 @@ class DailyReviewEngine:
     """生成可追溯的成交配对、择时诊断和确定性操作评分。"""
 
     MODEL = "local-deterministic-review-v2"
-    PROMPT_VERSION = "daily-review-v2"
+    PROMPT_VERSION = "daily-review-v3"
 
     def generate(self, facts: DailyReviewFacts) -> dict:
         turnover = facts.buyAmount + facts.sellAmount
@@ -72,7 +72,7 @@ class DailyReviewEngine:
         timing = self._analyze_timing(facts)
         metrics = self._metrics(pairs, cross_day_pairs, turnover, fee_rate, plan_coverage)
         score = self._score(facts, pairs, cross_day_pairs, timing, plan_coverage)
-        findings, actions = self._findings(facts, metrics, timing)
+        findings, actions = self._findings(facts, metrics, timing, pairs, cross_day_pairs)
 
         period_name = {"DAILY": "当日", "WEEKLY": "本周", "MONTHLY": "本月"}.get(facts.reviewType, "本周期")
         if facts.tradeCount == 0:
@@ -239,13 +239,15 @@ class DailyReviewEngine:
                 cumulative_buy_pct[item["symbol"]] += impact
             if planned_pct is not None and snapshot_pct is not None and snapshot_pct > planned_pct:
                 item["positionLabel"] = "PLAN_EXCEEDED"
-            elif item["side"] == "BUY" and cumulative_buy_pct[item["symbol"]] > Decimal("15"):
-                item["positionLabel"] = "DAILY_OVERWEIGHT"
-            elif impact > Decimal("10"):
+            elif impact > Decimal("30"):
                 item["positionLabel"] = "OVERWEIGHT_TRADE"
-            elif snapshot_pct is not None and snapshot_pct > Decimal("20"):
+            elif item["side"] == "BUY" and cumulative_buy_pct[item["symbol"]] > Decimal("30"):
+                item["positionLabel"] = "DAILY_OVERWEIGHT"
+            elif snapshot_pct is not None and snapshot_pct > Decimal("30"):
                 item["positionLabel"] = "HIGH_CONCENTRATION"
-            elif impact > Decimal("5"):
+            elif impact >= Decimal("20") or (snapshot_pct is not None and snapshot_pct >= Decimal("20")):
+                item["positionLabel"] = "HIGH_POSITION"
+            elif impact >= Decimal("10"):
                 item["positionLabel"] = "MODERATE_POSITION"
             else:
                 item["positionLabel"] = "CONTROLLED_POSITION"
@@ -290,41 +292,46 @@ class DailyReviewEngine:
                 "timing": timing_score, "discipline": discipline,
                 "explanation": "总分由 T 盈亏30分、T执行30分、买卖点25分、计划纪律15分构成；行情缺失时择时按中性15分。"}
 
-    def _findings(self, facts: DailyReviewFacts, metrics: dict, timing: list[dict]) -> tuple[List[dict], List[str]]:
+    def _findings(self, facts: DailyReviewFacts, metrics: dict, timing: list[dict],
+                  pairs: list[dict], cross_day_pairs: list[dict]) -> tuple[List[dict], List[str]]:
         findings: List[dict] = []
         actions: List[str] = []
         if facts.tradeCount == 0:
             findings.append({"level": "INFO", "category": "执行", "message": "当日无成交。", "factRefs": ["tradeCount"]})
         elif Decimal(metrics["planCoverage"]) < 1:
-            findings.append({"level": "WARNING", "category": "纪律", "message": "存在计划外成交，需要补充交易依据。", "factRefs": ["plannedTradeCount", "trades"]})
+            details = [item for item in timing if not item["planned"]]
+            findings.append({"level": "WARNING", "category": "纪律", "message": "存在计划外成交，需要补充交易依据。", "factRefs": ["plannedTradeCount", "trades"], "details": details})
             actions.append("为计划外成交补充入场依据、止损条件和复盘结论。")
         if metrics["tPairCount"]:
             level = "GOOD" if Decimal(metrics["tNetProfit"]) > 0 else "WARNING"
-            findings.append({"level": level, "category": "T操作", "message": f"日内配对 {metrics['tPairCount']} 组，扣费后净盈亏 {metrics['tNetProfit']} 元。", "factRefs": ["trades", "totalFee"]})
+            findings.append({"level": level, "category": "T操作", "message": f"日内配对 {metrics['tPairCount']} 组，扣费后净盈亏 {metrics['tNetProfit']} 元。", "factRefs": ["trades", "totalFee"], "details": pairs})
         if metrics["crossDayPairCount"]:
             level = "GOOD" if Decimal(metrics["crossDayNetProfit"]) > 0 else "WARNING"
-            findings.append({"level": level, "category": "跨日交易", "message": f"跨日配对 {metrics['crossDayPairCount']} 组，扣费后净盈亏 {metrics['crossDayNetProfit']} 元。", "factRefs": ["priorTrades", "trades"]})
+            findings.append({"level": level, "category": "跨日交易", "message": f"跨日配对 {metrics['crossDayPairCount']} 组，扣费后净盈亏 {metrics['crossDayNetProfit']} 元。", "factRefs": ["priorTrades", "trades"], "details": cross_day_pairs})
         chase_failed = sum(item["label"] == "CHASE_FAILED" for item in timing)
         panic = sum(item["label"] == "PANIC_SELL" for item in timing)
         if chase_failed:
-            findings.append({"level": "WARNING", "category": "追涨", "message": f"发现 {chase_failed} 次追涨后回落。", "factRefs": ["trades", "marketBars"]})
+            findings.append({"level": "WARNING", "category": "追涨", "message": f"发现 {chase_failed} 次追涨后回落。", "factRefs": ["trades", "marketBars"], "details": [item for item in timing if item["label"] == "CHASE_FAILED"]})
             actions.append("追涨前明确突破确认条件和失败退出位置。")
         if panic:
-            findings.append({"level": "WARNING", "category": "杀跌", "message": f"发现 {panic} 次低位卖出后价格修复。", "factRefs": ["trades", "marketBars"]})
+            findings.append({"level": "WARNING", "category": "杀跌", "message": f"发现 {panic} 次低位卖出后价格修复。", "factRefs": ["trades", "marketBars"], "details": [item for item in timing if item["label"] == "PANIC_SELL"]})
             actions.append("区分计划止损与盘中恐慌卖出，预先设置触发条件。")
         position_warnings = sum(item["positionLabel"] in
                                 {"PLAN_EXCEEDED", "DAILY_OVERWEIGHT", "OVERWEIGHT_TRADE", "HIGH_CONCENTRATION"}
                                 for item in timing)
         if position_warnings:
+            details = [item for item in timing if item["positionLabel"] in
+                       {"PLAN_EXCEEDED", "DAILY_OVERWEIGHT", "OVERWEIGHT_TRADE", "HIGH_CONCENTRATION"}]
             findings.append({"level": "WARNING", "category": "仓位",
                              "message": f"发现 {position_warnings} 笔仓位偏重或超过计划的操作。",
-                             "factRefs": ["trades", "holdingSnapshots"]})
+                             "factRefs": ["trades", "holdingSnapshots"], "details": details})
             actions.append("下单前核对单笔资金占比、单股总仓位和计划仓位上限。")
         missing_positions = sum(item["positionLabel"] == "POSITION_UNAVAILABLE" for item in timing)
         if missing_positions:
             findings.append({"level": "INFO", "category": "仓位数据",
                              "message": f"有 {missing_positions} 笔成交缺少当日资产快照，无法评价仓位。",
-                             "factRefs": ["trades", "holdingSnapshots"]})
+                             "factRefs": ["trades", "holdingSnapshots"],
+                             "details": [item for item in timing if item["positionLabel"] == "POSITION_UNAVAILABLE"]})
             actions.append("补充对应交易日收盘后的最新资产快照，并填写快照实际生成时间。")
         if not actions:
             actions.append("继续完整记录成交时间、手续费和计划依据。")
@@ -335,6 +342,7 @@ class DailyReviewEngine:
                     momentum: Optional[Decimal], future_return: Optional[Decimal]) -> dict:
         return {"symbol": trade.symbol, "name": trade.name, "side": trade.side,
                 "tradedAt": trade.tradedAt.isoformat(), "price": str(trade.price), "label": label,
+                "planned": trade.tradePlanId is not None,
                 "amount": DailyReviewEngine._money(trade.amount or trade.price * trade.quantity),
                 "accountPositionPct": None if trade.accountPositionPct is None else str(trade.accountPositionPct.quantize(Decimal("0.0001"))),
                 "snapshotPositionPct": None if trade.snapshotPositionPct is None else str(trade.snapshotPositionPct.quantize(Decimal("0.0001"))),
