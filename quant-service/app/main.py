@@ -1,25 +1,30 @@
+import os
+
 from fastapi import FastAPI, File, HTTPException, Query, UploadFile
 
 from .models import DataEnvelope, Period
-from .providers import FixtureProvider, ProviderUnavailable
+from .providers import FixtureProvider, ProviderUnavailable, TdxProvider
 from .service import MarketDataService
 from .analysis import AnalysisEngine, AnalysisRequest, SAMPLE_STRATEGY, StrategySpec, validate_strategy
 from .ocr import ScreenshotOcrService
 from .review import DailyReviewEngine, DailyReviewFacts, ReviewBar
 
 app = FastAPI(title="TraderOS Data Platform", version="5.0.0")
-service = MarketDataService([
-    FixtureProvider("fixture-primary", fail_symbols={"000002"}),
-    FixtureProvider("fixture-secondary"),
-])
+tdx_base_url = os.getenv("TDX_BASE_URL")
+providers = ([TdxProvider(
+    tdx_base_url,
+    float(os.getenv("TDX_TIMEOUT_SECONDS", "3")),
+)] if tdx_base_url else []) + [FixtureProvider("fixture-fallback")]
+service = MarketDataService(providers)
 analysis_engine = AnalysisEngine(service)
 ocr_service = ScreenshotOcrService()
 review_engine = DailyReviewEngine()
 
 
 @app.get("/health")
-async def health() -> dict[str, str]:
-    return {"status": "UP", "service": "quant-service"}
+async def health() -> dict:
+    return {"status": "UP", "service": "quant-service",
+            "marketDataProviders": [provider.code for provider in service.providers]}
 
 
 @app.get("/internal/v1/market-data/{symbol}/quote", response_model=DataEnvelope)

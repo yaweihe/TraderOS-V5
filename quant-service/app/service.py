@@ -53,13 +53,17 @@ class MarketDataService:
                 completeness = 1.0 if data else 0.0
                 consistency = 1.0 if not failures else 0.9
                 overall = round(completeness * 0.5 + freshness * 0.3 + consistency * 0.2, 4)
+                stale = freshness < 0.5
+                flags = [f"provider_failed:{code}" for code in failures]
+                if stale:
+                    flags.append("stale_data")
                 envelope = DataEnvelope(
                     data=data,
                     evidence=SourceEvidence(
                         source=provider.code,
                         observedAt=observed_at,
                         receivedAt=now,
-                        stale=freshness < 0.5,
+                        stale=stale,
                         fallbackUsed=index > 0,
                     ),
                     quality=QualityReport(
@@ -67,8 +71,8 @@ class MarketDataService:
                         completeness=completeness,
                         freshness=freshness,
                         consistency=consistency,
-                        decisionAllowed=overall >= 0.5,
-                        flags=[f"provider_failed:{code}" for code in failures],
+                        decisionAllowed=overall >= 0.65 and not stale,
+                        flags=flags,
                     ),
                 )
                 self.cache[cache_key] = CacheEntry(envelope, time.monotonic() + self.ttl_seconds)

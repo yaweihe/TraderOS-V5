@@ -340,6 +340,7 @@ class AnalysisEngine:
         periods = {item.timeframe for item in request.strategy.indicators}
         datasets = {}
         quality_scores = []
+        quality_allowed = []
         evidence = []
         for period in periods:
             required = max((int(max(item.params.values(), default=0)) for item in request.strategy.indicators
@@ -347,10 +348,11 @@ class AnalysisEngine:
             envelope = await self.market_data.klines(request.symbol, period, max(120, required + 5))
             datasets[period] = envelope.data
             quality_scores.append(envelope.quality.overall)
+            quality_allowed.append(envelope.quality.decisionAllowed)
             evidence.append({"timeframe": period.value, **envelope.evidence.model_dump(mode="json")})
 
         overall_quality = min(quality_scores)
-        if overall_quality < request.strategy.minimumDataQuality:
+        if not all(quality_allowed) or overall_quality < request.strategy.minimumDataQuality:
             return {
                 "status": "INSUFFICIENT_DATA",
                 "symbol": request.symbol,

@@ -35,6 +35,9 @@ services:
 
   quant-service:
     build: ./quant-service
+    environment:
+      TDX_BASE_URL: ${TDX_BASE_URL:-http://host.docker.internal:8090}
+      TDX_TIMEOUT_SECONDS: ${TDX_TIMEOUT_SECONDS:-3}
     ports: ["8000:8000"]
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
