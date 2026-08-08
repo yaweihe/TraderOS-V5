@@ -258,6 +258,12 @@ function reviewLabel(value: string) {
     UNAVAILABLE: '行情不足' } as Record<string, string>)[value] || value
 }
 
+function pairTimeline(pair: any) {
+  return pair.type === 'REVERSE_T'
+    ? `${pair.sellTime} 卖出 → ${pair.buyTime} 买入`
+    : `${pair.buyTime} 买入 → ${pair.sellTime} 卖出`
+}
+
 onMounted(async () => {
   await loadWatchlist()
   await Promise.all([searchPlanStocks(''), searchRecordStocks('')])
@@ -396,7 +402,7 @@ onMounted(async () => {
             <article><label>今日操作评分</label><strong>{{ dailyReview.result.operationScore?.total ?? '—' }}</strong><small>{{ dailyReview.result.operationScore?.grade ?? '暂无评分' }}</small></article>
           </section>
           <section class="history-card"><h3>复盘摘要</h3><p>{{ dailyReview.result.summary }}</p></section>
-          <section class="history-card"><h3>当日成交配对</h3><p v-if="!dailyReview.result.tradePairs?.length" class="empty">没有可配对的当日买卖</p><div v-for="(pair, index) in dailyReview.result.tradePairs" :key="`${pair.symbol}-${index}`" class="history-row"><span>{{ pair.name }} · {{ reviewLabel(pair.type) }}<small>{{ pair.buyTime }} 买入 → {{ pair.sellTime }} 卖出</small></span><b>{{ pair.quantity }} 股 · 净盈亏 {{ pair.netProfit }}</b><time>{{ reviewLabel(pair.result) }} · 费用 {{ pair.allocatedFee }}</time></div></section>
+          <section class="history-card"><h3>当日成交配对</h3><p v-if="!dailyReview.result.tradePairs?.length" class="empty">没有可配对的当日买卖</p><div v-for="(pair, index) in dailyReview.result.tradePairs" :key="`${pair.symbol}-${index}`" class="history-row"><span>{{ pair.name }} · {{ reviewLabel(pair.type) }}<small>{{ pairTimeline(pair) }}</small></span><b>{{ pair.quantity }} 股 · 净盈亏 {{ pair.netProfit }}</b><time>{{ reviewLabel(pair.result) }} · 费用 {{ pair.allocatedFee }}</time></div></section>
           <section class="history-card"><h3>买卖点与行为分析</h3><p v-if="!dailyReview.result.timingAnalysis?.length" class="empty">暂无成交分析</p><div v-for="(item, index) in dailyReview.result.timingAnalysis" :key="`${item.symbol}-${item.tradedAt}-${index}`" class="history-row"><span>{{ item.name }} · {{ item.side === 'BUY' ? '买入' : '卖出' }}<small>{{ item.tradedAt }} · {{ item.price }}</small></span><b>{{ reviewLabel(item.label) }}</b><time>{{ item.rangePosition == null ? '缺少同日分钟行情' : `日内位置 ${item.rangePosition}` }}</time></div></section>
           <section v-if="dailyReview.result.operationScore" class="history-card"><h3>评分构成</h3><div class="score-breakdown"><span>盈亏结果 {{ dailyReview.result.operationScore.profitability }}/30</span><span>T 执行 {{ dailyReview.result.operationScore.tExecution }}/30</span><span>买卖点 {{ dailyReview.result.operationScore.timing }}/25</span><span>计划纪律 {{ dailyReview.result.operationScore.discipline }}/15</span></div><p>{{ dailyReview.result.operationScore.explanation }}</p></section>
           <section class="history-card"><h3>发现与归因</h3><div v-for="item in dailyReview.result.findings" :key="item.category + item.message" class="history-row"><span>{{ item.category }}<small>{{ item.factRefs.join(' · ') }}</small></span><b>{{ item.message }}</b><time>{{ item.level }}</time></div></section>

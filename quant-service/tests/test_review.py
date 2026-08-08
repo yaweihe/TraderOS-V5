@@ -61,6 +61,26 @@ class DailyReviewEngineTest(unittest.TestCase):
         self.assertIsInstance(result["operationScore"]["total"], int)
         self.assertTrue(any(item["category"] == "追涨" for item in result["findings"]))
 
+    def test_screenshot_trade_sequence_keeps_local_times_and_reverse_t_order(self):
+        trades = [
+            ReviewTrade(symbol="000657", name="中钨高新", side="BUY", price="64.150", quantity=100,
+                        fee="5.06", tradedAt="2026-08-07T09:32:26"),
+            ReviewTrade(symbol="000657", name="中钨高新", side="BUY", price="64.520", quantity=100,
+                        fee="5.06", tradedAt="2026-08-07T09:40:26"),
+            ReviewTrade(symbol="000657", name="中钨高新", side="SELL", price="65.330", quantity=300,
+                        fee="15.00", tradedAt="2026-08-07T10:15:40"),
+            ReviewTrade(symbol="000657", name="中钨高新", side="BUY", price="67.010", quantity=100,
+                        fee="5.07", tradedAt="2026-08-07T15:00:00"),
+        ]
+        facts = DailyReviewFacts(reviewDate="2026-08-07", tradeCount=4, buyAmount="19568",
+                                 sellAmount="19599", totalFee="30.19", plannedTradeCount=0,
+                                 holdingCount=0, holdingMarketValue=0, holdingProfitLoss=0, trades=trades)
+        pairs = DailyReviewEngine().generate(facts)["tradePairs"]
+        self.assertEqual(["NORMAL_T", "NORMAL_T", "REVERSE_T"], [item["type"] for item in pairs])
+        self.assertEqual("2026-08-07T09:32:26", pairs[0]["buyTime"])
+        self.assertEqual("2026-08-07T10:15:40", pairs[2]["sellTime"])
+        self.assertEqual("2026-08-07T15:00:00", pairs[2]["buyTime"])
+
 
 if __name__ == "__main__":
     unittest.main()

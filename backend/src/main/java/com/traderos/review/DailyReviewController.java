@@ -113,7 +113,8 @@ public class DailyReviewController {
                             .put("symbol", rs.getString("symbol")).put("name", rs.getString("name"))
                             .put("side", rs.getString("side")).put("price", rs.getBigDecimal("price"))
                             .put("quantity", rs.getBigDecimal("quantity")).put("fee", rs.getBigDecimal("fee"))
-                            .put("tradedAt", rs.getTimestamp("traded_at").toLocalDateTime().toString());
+                            // MySQL DATETIME 表示无时区的中国本地成交时间；按文本读取，避免容器 UTC 时区平移 8 小时。
+                            .put("tradedAt", rs.getString("traded_at").replace(' ', 'T'));
                     Long planId = rs.getObject("trade_plan_id", Long.class);
                     if (planId == null) row.putNull("tradePlanId"); else row.put("tradePlanId", planId);
                     rows.add(row);
