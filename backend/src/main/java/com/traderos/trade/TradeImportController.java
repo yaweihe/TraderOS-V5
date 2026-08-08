@@ -82,9 +82,10 @@ public class TradeImportController {
                 if (index < recordIds.size()) {
                     updateRecord(recordIds.get(index), user.id(), stockId, trade);
                 } else {
-                    long newRecordId = insertRecord(user.id(), stockId, trade, "截图 OCR 自动导入");
-                    linkRecord(importId, newRecordId, index);
-                    recordIds.add(newRecordId);
+                    long recordId = findMatchingRecord(user.id(), stockId, trade)
+                            .orElseGet(() -> insertRecord(user.id(), stockId, trade, "截图 OCR 自动导入"));
+                    linkRecord(importId, recordId, index);
+                    recordIds.add(recordId);
                 }
             }
         }
@@ -96,15 +97,16 @@ public class TradeImportController {
     /** 用户逐笔修订多标的草稿后整批入账；确认的合法证券身份可补入本地主数据。 */
     @PostMapping("/{importId}/confirm")
     @Transactional
-    public ApiResponse<Map<String, List<Long>>> confirm(@AuthenticationPrincipal UserPrincipal user,
-                                                         @PathVariable long importId,
-                                                         @Valid @RequestBody ConfirmBatchRequest request) {
+    public ApiResponse<Map<String, Object>> confirm(@AuthenticationPrincipal UserPrincipal user,
+                                                    @PathVariable long importId,
+                                                    @Valid @RequestBody ConfirmBatchRequest request) {
         String status = jdbc.sql("select status from trade_imports where id=:id and user_id=:userId")
                 .param("id", importId).param("userId", user.id()).query(String.class).optional()
                 .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "import not found"));
         if (!"NEEDS_CONFIRMATION".equals(status))
             throw new ResponseStatusException(HttpStatus.CONFLICT, "import already processed");
         List<Long> recordIds = new ArrayList<>();
+        int duplicateTradeCount = 0;
         for (int index = 0; index < request.trades().size(); index++) {
             ConfirmRequest trade = request.trades().get(index);
             long stockId;
@@ -116,7 +118,10 @@ public class TradeImportController {
                             "invalid stock identity at row " + (index + 1), exception);
                 throw exception;
             }
-            long recordId = insertRecord(user.id(), stockId, mapper.valueToTree(trade), "截图 OCR 人工确认");
+            JsonNode fields = mapper.valueToTree(trade);
+            Optional<Long> existingRecord = findMatchingRecord(user.id(), stockId, fields);
+            long recordId = existingRecord.orElseGet(() -> insertRecord(user.id(), stockId, fields, "截图 OCR 人工确认"));
+            if (existingRecord.isPresent()) duplicateTradeCount++;
             linkRecord(importId, recordId, index);
             recordIds.add(recordId);
         }
@@ -125,7 +130,7 @@ public class TradeImportController {
                         "where id=:id and user_id=:userId")
                 .param("recordId", recordIds.get(0)).param("fields", fields.toString()).param("id", importId)
                 .param("userId", user.id()).update();
-        return ApiResponse.ok(Map.of("ids", recordIds));
+        return ApiResponse.ok(Map.of("ids", recordIds, "duplicateTradeCount", duplicateTradeCount));
     }
 
     private JsonNode recognize(List<MultipartFile> files) {
@@ -204,6 +209,17 @@ public class TradeImportController {
                 .param("tradedAt", LocalDateTime.parse(fields.path("tradedAt").asText())).param("note", note)
                 .update(keyHolder, "id");
         return Objects.requireNonNull(keyHolder.getKey()).longValue();
+    }
+
+    /** 同一成交可能同时出现在详情截图和历史汇总截图中，按稳定成交字段复用已有记录。 */
+    private Optional<Long> findMatchingRecord(long userId, long stockId, JsonNode fields) {
+        return jdbc.sql("select id from trade_records where user_id=:userId and stock_id=:stockId and side=:side " +
+                        "and price=:price and quantity=:quantity and traded_at=:tradedAt order by id limit 1")
+                .param("userId", userId).param("stockId", stockId).param("side", fields.path("side").asText())
+                .param("price", new BigDecimal(fields.path("price").asText()))
+                .param("quantity", new BigDecimal(fields.path("quantity").asText()))
+                .param("tradedAt", LocalDateTime.parse(fields.path("tradedAt").asText()))
+                .query(Long.class).optional();
     }
 
     /** 用新版 OCR 结果原地纠正此前自动保存的成交记录。 */

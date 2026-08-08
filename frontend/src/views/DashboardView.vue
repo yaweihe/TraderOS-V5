@@ -218,11 +218,14 @@ async function confirmImport() {
     || !trade.side || Number(trade.price) <= 0 || Number(trade.quantity) <= 0 || !trade.tradedAt)
   if (invalidIndex >= 0) return ElMessage.warning(`第 ${invalidIndex + 1} 笔成交存在无效字段，请检查后再保存`)
   try {
-    await api.post(`/trade-records/imports/${importResult.value.importId}/confirm`, { trades: importResult.value.trades })
+    const response = await api.post(`/trade-records/imports/${importResult.value.importId}/confirm`, { trades: importResult.value.trades })
     importResult.value.status = 'CONFIRMED'
     screenshotFiles.value = []
     await loadTrades()
-    ElMessage.success(`已确认并保存 ${importResult.value.trades.length} 笔成交`)
+    const duplicates = response.data.data.duplicateTradeCount || 0
+    ElMessage.success(duplicates
+      ? `已确认 ${importResult.value.trades.length} 笔，跳过 ${duplicates} 笔已有成交`
+      : `已确认并保存 ${importResult.value.trades.length} 笔成交`)
   } catch (error: any) {
     if (error.response?.status === 422) ElMessage.error('存在无法匹配的证券代码或名称，请检查提示行')
     else throw error
