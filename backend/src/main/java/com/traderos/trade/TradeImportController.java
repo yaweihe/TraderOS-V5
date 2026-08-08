@@ -32,7 +32,7 @@ import java.util.*;
 @RestController
 @RequestMapping("/api/v1/trade-records/imports")
 public class TradeImportController {
-    private static final int OCR_PARSER_VERSION = 3;
+    private static final int OCR_PARSER_VERSION = 4;
     private static final Set<String> ALLOWED_TYPES = Set.of("image/png", "image/jpeg");
     private final RestClient quant;
     private final JdbcClient jdbc;
@@ -60,12 +60,14 @@ public class TradeImportController {
         List<JsonNode> trades = recognized.path("trades").isArray()
                 ? mapper.convertValue(recognized.path("trades"), new com.fasterxml.jackson.core.type.TypeReference<>() {})
                 : List.of(fields);
-        Optional<Long> stockId = resolveStock(fields);
-        stockId.ifPresent(id -> {
-            normalizeStock(fields, id);
-            trades.forEach(trade -> normalizeStock(trade, id));
-        });
-        boolean eligible = recognized.path("autoSaveEligible").asBoolean() && stockId.isPresent();
+        List<Optional<Long>> stockIds = trades.stream().map(this::resolveStock).toList();
+        for (int index = 0; index < trades.size(); index++) {
+            int tradeIndex = index;
+            stockIds.get(index).ifPresent(id -> normalizeStock(trades.get(tradeIndex), id));
+        }
+        if (!stockIds.isEmpty()) stockIds.get(0).ifPresent(id -> normalizeStock(fields, id));
+        boolean eligible = recognized.path("autoSaveEligible").asBoolean()
+                && !stockIds.isEmpty() && stockIds.stream().allMatch(Optional::isPresent);
         String status = eligible ? "AUTO_SAVED" : "NEEDS_CONFIRMATION";
         long importId = existing.map(ExistingImport::id)
                 .orElseGet(() -> insertImport(user.id(), status, recognized, files, batchHash));
@@ -74,10 +76,11 @@ public class TradeImportController {
         if (eligible) {
             for (int index = 0; index < trades.size(); index++) {
                 JsonNode trade = trades.get(index);
+                long stockId = stockIds.get(index).orElseThrow();
                 if (index < recordIds.size()) {
-                    updateRecord(recordIds.get(index), user.id(), stockId.get(), trade);
+                    updateRecord(recordIds.get(index), user.id(), stockId, trade);
                 } else {
-                    long newRecordId = insertRecord(user.id(), stockId.get(), trade, "截图 OCR 自动导入");
+                    long newRecordId = insertRecord(user.id(), stockId, trade, "截图 OCR 自动导入");
                     linkRecord(importId, newRecordId, index);
                     recordIds.add(newRecordId);
                 }

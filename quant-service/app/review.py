@@ -45,6 +45,7 @@ class DailyReviewFacts(BaseModel):
     holdingMarketValue: Decimal = Field(ge=0)
     holdingProfitLoss: Decimal
     trades: list[ReviewTrade] = Field(default_factory=list)
+    priorTrades: list[ReviewTrade] = Field(default_factory=list)
     marketBars: dict[str, list[ReviewBar]] = Field(default_factory=dict)
 
 
@@ -59,9 +60,10 @@ class DailyReviewEngine:
         fee_rate = facts.totalFee / turnover if turnover else ZERO
         plan_coverage = Decimal(facts.plannedTradeCount) / Decimal(facts.tradeCount) if facts.tradeCount else ZERO
         pairs, unmatched = self._pair_trades(facts.trades)
+        cross_day_pairs, unmatched = self._pair_cross_day(facts.priorTrades, unmatched)
         timing = self._analyze_timing(facts)
-        metrics = self._metrics(pairs, turnover, fee_rate, plan_coverage)
-        score = self._score(facts, pairs, timing, plan_coverage)
+        metrics = self._metrics(pairs, cross_day_pairs, turnover, fee_rate, plan_coverage)
+        score = self._score(facts, pairs, cross_day_pairs, timing, plan_coverage)
         findings, actions = self._findings(facts, metrics, timing)
 
         if facts.tradeCount == 0:
@@ -69,7 +71,8 @@ class DailyReviewEngine:
         else:
             summary = (
                 f"当日 {facts.tradeCount} 笔成交，完成 {len(pairs)} 组日内配对，"
-                f"T 操作净盈亏 {metrics['tNetProfit']} 元，今日操作评分 {score['total']} 分。"
+                f"T 操作净盈亏 {metrics['tNetProfit']} 元，跨日交易净盈亏 {metrics['crossDayNetProfit']} 元，"
+                f"今日操作评分 {score['total']} 分。"
             )
         return {
             "status": "COMPLETED",
@@ -78,6 +81,7 @@ class DailyReviewEngine:
             "summary": summary,
             "metrics": metrics,
             "tradePairs": pairs,
+            "crossDayPairs": cross_day_pairs,
             "unmatchedTrades": unmatched,
             "timingAnalysis": timing,
             "operationScore": score,
@@ -131,8 +135,60 @@ class DailyReviewEngine:
                     trade = item["trade"]
                     unmatched.append({"symbol": symbol, "name": trade.name, "side": trade.side,
                                       "quantity": str(item["remaining"]), "price": str(trade.price),
-                                      "tradedAt": trade.tradedAt.isoformat()})
+                                      "tradedAt": trade.tradedAt.isoformat(),
+                                      "allocatedFee": self._money(trade.fee / trade.quantity * item["remaining"])})
         return pairs, unmatched
+
+    def _pair_cross_day(self, prior_trades: list[ReviewTrade], unmatched: list[dict]) -> tuple[list[dict], list[dict]]:
+        """先还原历史 FIFO 持仓，再把当日未配对卖出与历史买入配成跨日交易。"""
+        lots: dict[str, deque[dict]] = defaultdict(deque)
+        for trade in sorted(prior_trades, key=lambda item: item.tradedAt):
+            if trade.side == "BUY":
+                lots[trade.symbol].append({"trade": trade, "remaining": trade.quantity})
+                continue
+            remaining = trade.quantity
+            while remaining > 0 and lots[trade.symbol]:
+                opened = lots[trade.symbol][0]
+                quantity = min(remaining, opened["remaining"])
+                remaining -= quantity
+                opened["remaining"] -= quantity
+                if opened["remaining"] == 0:
+                    lots[trade.symbol].popleft()
+
+        pairs: list[dict] = []
+        remaining_unmatched: list[dict] = []
+        for current in sorted(unmatched, key=lambda item: item["tradedAt"]):
+            if current["side"] != "SELL":
+                remaining_unmatched.append(current)
+                continue
+            remaining = Decimal(current["quantity"])
+            sell_fee_per_unit = Decimal(current["allocatedFee"]) / remaining if remaining else ZERO
+            while remaining > 0 and lots[current["symbol"]]:
+                # 跨日 T 归因优先匹配最近一次未平仓买入，而不是历史底仓的最早成本。
+                opened = lots[current["symbol"]][-1]
+                buy = opened["trade"]
+                quantity = min(remaining, opened["remaining"])
+                buy_fee = buy.fee / buy.quantity * quantity
+                sell_fee = sell_fee_per_unit * quantity
+                gross = (Decimal(current["price"]) - buy.price) * quantity
+                net = gross - buy_fee - sell_fee
+                sell_time = datetime.fromisoformat(current["tradedAt"])
+                pairs.append({"symbol": current["symbol"], "name": current["name"], "type": "CROSS_DAY",
+                              "quantity": str(quantity), "buyTime": buy.tradedAt.isoformat(),
+                              "sellTime": current["tradedAt"], "buyPrice": str(buy.price),
+                              "sellPrice": current["price"], "holdingDays": (sell_time.date() - buy.tradedAt.date()).days,
+                              "grossProfit": self._money(gross), "allocatedFee": self._money(buy_fee + sell_fee),
+                              "netProfit": self._money(net), "result": "SUCCESS" if net > 0 else "FAILED"})
+                remaining -= quantity
+                opened["remaining"] -= quantity
+                if opened["remaining"] == 0:
+                    lots[current["symbol"]].pop()
+            if remaining > 0:
+                copy = dict(current)
+                copy["quantity"] = str(remaining)
+                copy["allocatedFee"] = self._money(sell_fee_per_unit * remaining)
+                remaining_unmatched.append(copy)
+        return pairs, remaining_unmatched
 
     def _analyze_timing(self, facts: DailyReviewFacts) -> list[dict]:
         """用当日分钟线评估成交区间位置及成交前后走势；无同日行情时明确降级。"""
@@ -164,25 +220,28 @@ class DailyReviewEngine:
             results.append(self._timing_row(trade, label, position, momentum, future_return))
         return results
 
-    def _metrics(self, pairs: list[dict], turnover: Decimal, fee_rate: Decimal,
+    def _metrics(self, pairs: list[dict], cross_day_pairs: list[dict], turnover: Decimal, fee_rate: Decimal,
                  plan_coverage: Decimal) -> dict:
         normal = sum(1 for pair in pairs if pair["type"] == "NORMAL_T")
         reverse = len(pairs) - normal
         successes = sum(1 for pair in pairs if pair["result"] == "SUCCESS")
         net = sum((Decimal(pair["netProfit"]) for pair in pairs), ZERO)
+        cross_day_net = sum((Decimal(pair["netProfit"]) for pair in cross_day_pairs), ZERO)
         return {"turnover": self._money(turnover), "feeRate": str(fee_rate.quantize(Decimal("0.000001"))),
                 "planCoverage": str(plan_coverage.quantize(Decimal("0.0001"))), "normalTCount": normal,
                 "reverseTCount": reverse, "tPairCount": len(pairs), "tSuccessCount": successes,
                 "tSuccessRate": str((Decimal(successes) / len(pairs) if pairs else ZERO).quantize(Decimal("0.0001"))),
-                "tNetProfit": self._money(net)}
+                "tNetProfit": self._money(net), "crossDayPairCount": len(cross_day_pairs),
+                "crossDayNetProfit": self._money(cross_day_net)}
 
-    def _score(self, facts: DailyReviewFacts, pairs: list[dict], timing: list[dict],
+    def _score(self, facts: DailyReviewFacts, pairs: list[dict], cross_day_pairs: list[dict], timing: list[dict],
                plan_coverage: Decimal) -> dict:
         if not facts.tradeCount:
             return {"total": None, "grade": "NO_TRADE", "profitability": 0, "tExecution": 0,
                     "timing": 0, "discipline": 0, "explanation": "当日无成交，不评分。"}
-        net = sum((Decimal(pair["netProfit"]) for pair in pairs), ZERO)
-        success_rate = Decimal(sum(pair["result"] == "SUCCESS" for pair in pairs)) / len(pairs) if pairs else Decimal("0.5")
+        all_pairs = pairs + cross_day_pairs
+        net = sum((Decimal(pair["netProfit"]) for pair in all_pairs), ZERO)
+        success_rate = Decimal(sum(pair["result"] == "SUCCESS" for pair in all_pairs)) / len(all_pairs) if all_pairs else Decimal("0.5")
         available = [item for item in timing if item["label"] != "UNAVAILABLE"]
         good = sum(item["label"] in {"GOOD_TIMING", "CHASE_SUCCESS", "STOP_EFFECTIVE", "NEUTRAL"} for item in available)
         profitability = 30 if net > 0 else (10 if net < 0 else 20)
@@ -206,6 +265,9 @@ class DailyReviewEngine:
         if metrics["tPairCount"]:
             level = "GOOD" if Decimal(metrics["tNetProfit"]) > 0 else "WARNING"
             findings.append({"level": level, "category": "T操作", "message": f"日内配对 {metrics['tPairCount']} 组，扣费后净盈亏 {metrics['tNetProfit']} 元。", "factRefs": ["trades", "totalFee"]})
+        if metrics["crossDayPairCount"]:
+            level = "GOOD" if Decimal(metrics["crossDayNetProfit"]) > 0 else "WARNING"
+            findings.append({"level": level, "category": "跨日交易", "message": f"跨日配对 {metrics['crossDayPairCount']} 组，扣费后净盈亏 {metrics['crossDayNetProfit']} 元。", "factRefs": ["priorTrades", "trades"]})
         chase_failed = sum(item["label"] == "CHASE_FAILED" for item in timing)
         panic = sum(item["label"] == "PANIC_SELL" for item in timing)
         if chase_failed:

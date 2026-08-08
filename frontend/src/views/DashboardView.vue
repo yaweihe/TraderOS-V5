@@ -325,7 +325,7 @@ onMounted(async () => {
 
       <template v-else-if="activePanel === 'trades'">
         <section class="upload-card">
-          <div><h3>上传当天交易截图</h3><p>支持同一笔交易的行情页和交易详情页，最多 4 张。高置信结果自动保存，其余需确认。</p></div>
+          <div><h3>上传交易截图</h3><p>最多 4 张，可包含多个标的；系统按证券名称和代码分组，同一详情页中的多笔成交会分别保存。</p></div>
           <el-upload v-model:file-list="screenshotFiles" drag multiple :limit="4" :auto-upload="false" accept="image/png,image/jpeg">
             <div class="upload-copy">拖入截图，或点击选择文件</div>
             <template #tip><small>PNG/JPEG，单张不超过 10MB；图片识别后不长期保存</small></template>
@@ -403,6 +403,7 @@ onMounted(async () => {
           </section>
           <section class="history-card"><h3>复盘摘要</h3><p>{{ dailyReview.result.summary }}</p></section>
           <section class="history-card"><h3>当日成交配对</h3><p v-if="!dailyReview.result.tradePairs?.length" class="empty">没有可配对的当日买卖</p><div v-for="(pair, index) in dailyReview.result.tradePairs" :key="`${pair.symbol}-${index}`" class="history-row"><span>{{ pair.name }} · {{ reviewLabel(pair.type) }}<small>{{ pairTimeline(pair) }}</small></span><b>{{ pair.quantity }} 股 · 净盈亏 {{ pair.netProfit }}</b><time>{{ reviewLabel(pair.result) }} · 费用 {{ pair.allocatedFee }}</time></div></section>
+          <section class="history-card"><h3>跨日成交配对</h3><p v-if="!dailyReview.result.crossDayPairs?.length" class="empty">没有可匹配历史成本的跨日卖出</p><div v-for="(pair, index) in dailyReview.result.crossDayPairs" :key="`cross-${pair.symbol}-${index}`" class="history-row"><span>{{ pair.name }} · 隔日交易<small>{{ pair.buyTime }} 买入 → {{ pair.sellTime }} 卖出</small></span><b>{{ pair.quantity }} 股 · 净盈亏 {{ pair.netProfit }}</b><time>持有 {{ pair.holdingDays }} 天 · {{ reviewLabel(pair.result) }}</time></div></section>
           <section class="history-card"><h3>买卖点与行为分析</h3><p v-if="!dailyReview.result.timingAnalysis?.length" class="empty">暂无成交分析</p><div v-for="(item, index) in dailyReview.result.timingAnalysis" :key="`${item.symbol}-${item.tradedAt}-${index}`" class="history-row"><span>{{ item.name }} · {{ item.side === 'BUY' ? '买入' : '卖出' }}<small>{{ item.tradedAt }} · {{ item.price }}</small></span><b>{{ reviewLabel(item.label) }}</b><time>{{ item.rangePosition == null ? '缺少同日分钟行情' : `日内位置 ${item.rangePosition}` }}</time></div></section>
           <section v-if="dailyReview.result.operationScore" class="history-card"><h3>评分构成</h3><div class="score-breakdown"><span>盈亏结果 {{ dailyReview.result.operationScore.profitability }}/30</span><span>T 执行 {{ dailyReview.result.operationScore.tExecution }}/30</span><span>买卖点 {{ dailyReview.result.operationScore.timing }}/25</span><span>计划纪律 {{ dailyReview.result.operationScore.discipline }}/15</span></div><p>{{ dailyReview.result.operationScore.explanation }}</p></section>
           <section class="history-card"><h3>发现与归因</h3><div v-for="item in dailyReview.result.findings" :key="item.category + item.message" class="history-row"><span>{{ item.category }}<small>{{ item.factRefs.join(' · ') }}</small></span><b>{{ item.message }}</b><time>{{ item.level }}</time></div></section>

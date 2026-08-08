@@ -21,7 +21,7 @@ class OcrLine:
 
 
 class TradeScreenshotParser:
-    """把一组同花顺截图合并为一条结构化成交草稿。
+    """把一组同花顺截图按标的分组并解析为结构化成交草稿。
 
     解析器只使用白名单字段，不保留或返回 OCR 全文。行情页可补充证券代码，
     交易详情页提供成交方向、时间、价格、数量、金额和费用。
@@ -30,6 +30,25 @@ class TradeScreenshotParser:
     REQUIRED_FIELDS = ("side", "price", "quantity", "tradedAt")
 
     def parse(self, pages: Sequence[List[OcrLine]]) -> Dict[str, Any]:
+        groups = self._trade_groups(pages)
+        if len(groups) <= 1:
+            return self._parse_group(groups[0] if groups else pages)
+        results = [self._parse_group(group) for group in groups]
+        trades = [trade for result in results for trade in result["trades"]]
+        complete = bool(trades) and all(result["autoSaveEligible"] for result in results)
+        confidence = round(min((result["confidence"] for result in results), default=0.0), 4)
+        warnings = [warning for result in results for warning in result["warnings"]]
+        warnings.append(f"已按证券身份拆分为 {len(results)} 个标的")
+        return {
+            "documentType": "MULTI_TRADE_DETAIL", "status": "READY" if complete else "NEEDS_CONFIRMATION",
+            "autoSaveEligible": complete, "confidence": confidence,
+            "pageTypes": [self._classify(page) for page in pages],
+            "fields": trades[0] if trades else {}, "trades": trades,
+            "fieldConfidence": results[0]["fieldConfidence"] if results else {},
+            "warnings": warnings,
+        }
+
+    def _parse_group(self, pages: Sequence[List[OcrLine]]) -> Dict[str, Any]:
         lines = [line for page in pages for line in page]
         page_types = [self._classify(page) for page in pages]
         trade_lines = [line for page, page_type in zip(pages, page_types) if page_type == "TRADE_DETAIL" for line in page]
@@ -58,7 +77,11 @@ class TradeScreenshotParser:
                 "tradedAt": traded_at[0], "price": price[0], "amount": amount[0],
                 "quantity": quantity[0], "fee": fee[0] or "0", "fieldConfidence": confidence,
             })
-            trade_confidences.extend(confidence[field] for field in self.REQUIRED_FIELDS)
+        complete_trades = [trade for trade in trades if all(trade.get(field) is not None for field in self.REQUIRED_FIELDS)]
+        skipped_count = len(trades) - len(complete_trades)
+        if complete_trades:
+            trades = complete_trades
+        trade_confidences = [trade["fieldConfidence"][field] for trade in trades for field in self.REQUIRED_FIELDS]
         parsed = trades[0] if trades else {"symbol": symbol, "name": name}
         field_confidence = parsed.pop("fieldConfidence", {}) if trades else {}
         for trade in trades[1:]:
@@ -67,6 +90,9 @@ class TradeScreenshotParser:
         identity_confidence = max(self._confidence_for(lines, symbol), self._confidence_for(lines, name))
         overall = round(min(trade_confidences + [identity_confidence]), 4) if trade_confidences else 0.0
         auto_save = complete and overall >= 0.85 and "TRADE_DETAIL" in page_types
+        warnings = self._warnings(parsed, page_types)
+        if skipped_count:
+            warnings.append(f"已忽略 {skipped_count} 条截图边缘的不完整成交")
         return {
             "documentType": "TRADE_DETAIL",
             "status": "READY" if auto_save else "NEEDS_CONFIRMATION",
@@ -76,8 +102,30 @@ class TradeScreenshotParser:
             "fields": parsed,
             "trades": trades,
             "fieldConfidence": field_confidence,
-            "warnings": self._warnings(parsed, page_types),
+            "warnings": warnings,
         }
+
+    def _trade_groups(self, pages: Sequence[List[OcrLine]]) -> List[List[List[OcrLine]]]:
+        """每个交易详情页匹配同名行情页；缺少名称时使用最近且尚未使用的前置行情页。"""
+        contexts = [(index, page, self._name(page)) for index, page in enumerate(pages)
+                    if self._classify(page) == "MARKET_CONTEXT"]
+        used_contexts: set[int] = set()
+        groups: List[List[List[OcrLine]]] = []
+        for detail_index, detail in enumerate(pages):
+            if self._classify(detail) != "TRADE_DETAIL":
+                continue
+            detail_name = self._name(detail)
+            exact = next(((index, page) for index, page, name in contexts
+                          if index not in used_contexts and detail_name and name == detail_name), None)
+            preceding = [(index, page) for index, page, _ in contexts
+                         if index not in used_contexts and index < detail_index]
+            context = exact or (preceding[-1] if preceding else None)
+            if context:
+                used_contexts.add(context[0])
+                groups.append([context[1], detail])
+            else:
+                groups.append([detail])
+        return groups
 
     @staticmethod
     def _classify(lines: List[OcrLine]) -> str:
@@ -101,12 +149,13 @@ class TradeScreenshotParser:
 
     @staticmethod
     def _name(lines: Sequence[OcrLine]) -> Optional[str]:
-        ignored = ("含", "ETF", "分析", "查看")
+        ignored = ("含", "ETF", "分析", "查看", "交易记录", "浮动盈亏", "当日盈亏", "持股天数",
+                   "实现盈亏", "价格", "金额", "数量", "费用", "税费", "买入", "卖出", "建仓")
         for line in sorted(lines, key=lambda item: item.y):
             text = line.text.strip()
-            if 2 <= len(text) <= 12 and re.fullmatch(r"[\u4e00-\u9fffA-Za-z]+", text) and not any(word in text for word in ignored):
-                if any(marker in text for marker in ("科技", "银行", "股份", "证券", "药业", "能源", "高新")):
-                    return text
+            if line.y < 450 and 2 <= len(text) <= 12 and re.fullmatch(r"[\u4e00-\u9fff]+", text) \
+                    and not any(word in text for word in ignored):
+                return text
         return None
 
     @staticmethod

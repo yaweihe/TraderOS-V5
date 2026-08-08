@@ -81,6 +81,24 @@ class DailyReviewEngineTest(unittest.TestCase):
         self.assertEqual("2026-08-07T10:15:40", pairs[2]["sellTime"])
         self.assertEqual("2026-08-07T15:00:00", pairs[2]["buyTime"])
 
+    def test_previous_day_latest_buy_is_matched_as_cross_day_trade(self):
+        prior = [
+            ReviewTrade(symbol="688825", name="长鑫科技", side="BUY", price="49", quantity=100,
+                        fee="5", tradedAt="2026-08-05T09:35:36"),
+            ReviewTrade(symbol="688825", name="长鑫科技", side="BUY", price="51.330", quantity=200,
+                        fee="5.10", tradedAt="2026-08-06T14:10:47"),
+        ]
+        sell = ReviewTrade(symbol="688825", name="长鑫科技", side="SELL", price="52.930", quantity=200,
+                           fee="10.40", tradedAt="2026-08-07T13:28:53")
+        facts = DailyReviewFacts(reviewDate="2026-08-07", tradeCount=1, buyAmount=0,
+                                 sellAmount="10586", totalFee="10.40", plannedTradeCount=0,
+                                 holdingCount=1, holdingMarketValue=0, holdingProfitLoss=0,
+                                 trades=[sell], priorTrades=prior)
+        result = DailyReviewEngine().generate(facts)
+        self.assertEqual(1, len(result["crossDayPairs"]))
+        self.assertEqual("2026-08-06T14:10:47", result["crossDayPairs"][0]["buyTime"])
+        self.assertEqual("304.50", result["crossDayPairs"][0]["netProfit"])
+
 
 if __name__ == "__main__":
     unittest.main()

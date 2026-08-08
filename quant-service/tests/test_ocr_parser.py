@@ -70,6 +70,36 @@ class TradeScreenshotParserTest(unittest.TestCase):
         self.assertEqual(["BUY", "SELL", "BUY", "BUY"], [item["side"] for item in result["trades"]])
         self.assertEqual("300", result["trades"][1]["quantity"])
 
+    def test_four_pages_are_grouped_into_two_symbols(self):
+        kang_market = [line("康龙化成", y=20), line("300759 深股通", y=40), line("分时", y=60)]
+        kang_trade = [line("康龙化成", y=20), line("交易记录", y=100)]
+        for index, (action, time, price) in enumerate((("买入", "15:00:00", "45.280"),
+                                                       ("建仓", "10:25:51", "43.570"))):
+            y = 140 + index * 120
+            kang_trade.extend([line(action, y=y), line(f"2026-08-07 {time}", x=100, y=y),
+                               line("价格", y=y + 40), line(price, x=220, y=y + 40),
+                               line("金额", x=400, y=y + 40), line("9000", x=600, y=y + 40),
+                               line("数量", y=y + 75), line("200", x=220, y=y + 75),
+                               line("费用", x=400, y=y + 75), line("5.09", x=600, y=y + 75)])
+        changxin_market = [line("长鑫科技", y=20), line("688825 沪股通", y=40), line("分时", y=60)]
+        changxin_trade = [line("长鑫科技", y=20), line("交易记录", y=100),
+                          line("卖出", y=140), line("2026-08-07 13:28:53", x=100, y=140),
+                          line("价格", y=180), line("52.930", x=220, y=180),
+                          line("金额", x=400, y=180), line("10586", x=600, y=180),
+                          line("数量", y=215), line("-200", x=220, y=215),
+                          line("税费", x=400, y=215), line("10.40", x=600, y=215),
+                          line("买入", y=260), line("2026-08-06 14:10:47", x=100, y=260),
+                          line("价格", y=300), line("51.330", x=220, y=300),
+                          line("金额", x=400, y=300), line("10266", x=600, y=300),
+                          line("数量", y=335), line("200", x=220, y=335),
+                          line("费用", x=400, y=335), line("5.10", x=600, y=335)]
+        result = TradeScreenshotParser().parse([kang_market, kang_trade, changxin_market, changxin_trade])
+        self.assertTrue(result["autoSaveEligible"])
+        self.assertEqual(4, len(result["trades"]))
+        self.assertEqual(["300759", "300759", "688825", "688825"],
+                         [trade["symbol"] for trade in result["trades"]])
+        self.assertEqual("2026-08-06T14:10:47", result["trades"][3]["tradedAt"])
+
 
 class HoldingScreenshotParserTest(unittest.TestCase):
     def test_multiple_holding_rows_are_parsed_without_creating_trades(self):

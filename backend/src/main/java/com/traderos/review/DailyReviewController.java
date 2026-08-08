@@ -98,6 +98,7 @@ public class DailyReviewController {
                 .put("holdingMarketValue", holdings.holdingMarketValue())
                 .put("holdingProfitLoss", holdings.holdingProfitLoss());
         result.set("trades", tradeDetails(userId, start, end));
+        result.set("priorTrades", priorTradeDetails(userId, start, end));
         return result;
     }
 
@@ -114,6 +115,29 @@ public class DailyReviewController {
                             .put("side", rs.getString("side")).put("price", rs.getBigDecimal("price"))
                             .put("quantity", rs.getBigDecimal("quantity")).put("fee", rs.getBigDecimal("fee"))
                             // MySQL DATETIME 表示无时区的中国本地成交时间；按文本读取，避免容器 UTC 时区平移 8 小时。
+                            .put("tradedAt", rs.getString("traded_at").replace(' ', 'T'));
+                    Long planId = rs.getObject("trade_plan_id", Long.class);
+                    if (planId == null) row.putNull("tradePlanId"); else row.put("tradePlanId", planId);
+                    rows.add(row);
+                    return null;
+                }).list();
+        return rows;
+    }
+
+    /** 为当日卖出补充同标的历史成交，用于还原跨日持仓成本；不包含与当日卖出无关的标的。 */
+    private ArrayNode priorTradeDetails(long userId, LocalDateTime start, LocalDateTime end) {
+        ArrayNode rows = mapper.createArrayNode();
+        jdbc.sql("select s.symbol,s.name,r.side,r.price,r.quantity,r.fee,r.traded_at,r.trade_plan_id " +
+                        "from trade_records r join stocks s on s.id=r.stock_id " +
+                        "where r.user_id=:userId and r.traded_at<:start and r.stock_id in (" +
+                        "select distinct c.stock_id from trade_records c where c.user_id=:userId " +
+                        "and c.side='SELL' and c.traded_at>=:start and c.traded_at<:end) order by r.traded_at,r.id")
+                .param("userId", userId).param("start", start).param("end", end)
+                .query((rs, rowNum) -> {
+                    ObjectNode row = mapper.createObjectNode()
+                            .put("symbol", rs.getString("symbol")).put("name", rs.getString("name"))
+                            .put("side", rs.getString("side")).put("price", rs.getBigDecimal("price"))
+                            .put("quantity", rs.getBigDecimal("quantity")).put("fee", rs.getBigDecimal("fee"))
                             .put("tradedAt", rs.getString("traded_at").replace(' ', 'T'));
                     Long planId = rs.getObject("trade_plan_id", Long.class);
                     if (planId == null) row.putNull("tradePlanId"); else row.put("tradePlanId", planId);
