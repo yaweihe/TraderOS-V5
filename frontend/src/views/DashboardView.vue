@@ -68,6 +68,62 @@ const strategyDiff = ref<any[]>([])
 const strategyFromVersion = ref<number>()
 const strategyToVersion = ref<number>()
 
+const strategyTermLabels: Record<string, string> = {
+  environment: '环境趋势', structure: '结构状态', trigger: '短线触发', momentum: '动量',
+  volume: '量能', stability: '稳定性', discipline: '执行纪律', trend: '趋势', direction: '方向',
+  continuation: '趋势延续', execution: '执行位置', environment_gate: '环境门控',
+  structure_gate: '结构门控', trigger_gate: '触发门控', volume_confirmation: '量能确认',
+  entry: '入场位置', precision: '精细择时', structure_roc: '结构周期动量',
+  structure_ma99: '价格相对 MA99', structure_ma128: '价格相对 MA128',
+  structure_ma225: '价格相对 MA225', entry_near_ma5: '入场价距 MA5',
+  entry_near_ma20: '入场价距 MA20', entry_near_ma99: '入场价距 MA99',
+  entry_near_ma225: '入场价距 MA225', entry_ma_spread: '短中均线收敛度',
+  entry_volume_ratio: '入场量能比', precision_near_ma5: '精细周期价距 MA5',
+  precision_near_ma20: '精细周期价距 MA20',
+}
+
+const strategyRuleLabels: Record<string, string> = {
+  'block-low-quality': '数据质量不足时阻断',
+  'block-below-long-support': '跌破长期均线支撑时阻断',
+  'observe-on-convergence': '均线收敛时保持观察',
+  'allow-plan-on-up-structure': '结构向上时允许制定计划',
+  'limit-position-without-volume-confirmation': '缺少量能确认时限制仓位',
+}
+
+function strategyTerm(value: string) {
+  return strategyTermLabels[value] || value
+}
+
+function strategyRule(value: string) {
+  return strategyRuleLabels[value] || value
+}
+
+function permissionText(value: unknown) {
+  if (typeof value !== 'string') return '无'
+  return ({ OBSERVE: '观察', PLAN_ALLOWED: '允许制定计划', BLOCKED: '阻断结论' } as Record<string, string>)[value] || value
+}
+
+function trendText(value: string) {
+  return ({ UP: '上行', DOWN: '下行', SIDEWAYS: '震荡' } as Record<string, string>)[value] || value
+}
+
+function actionText(action: any) {
+  const labels: Record<string, string> = {
+    block_conclusion: '阻断分析结论', set_permission: '设置许可',
+    reduce_confidence: '降低置信度', limit_position: '限制仓位',
+  }
+  const value = action.value == null ? '' : `：${action.action === 'set_permission' ? permissionText(action.value) : action.value}`
+  return `${labels[action.action] || action.action}${value}${action.reason ? `（${action.reason}）` : ''}`
+}
+
+function simulationConclusion(result: any) {
+  if (result.status !== 'COMPLETED') return '数据质量未通过，当前结果不能用于形成策略结论。'
+  if (result.permission === 'BLOCKED') return '命中了高优先级风险阻断规则，本次模拟不形成操作依据。'
+  if (result.permission === 'PLAN_ALLOWED') return '指标和风险规则满足当前草稿条件，允许进入交易计划评估，但不等于买入建议。'
+  if (result.riskAdjustments?.length) return '命中了限制性规则，因此维持观察；请查看下方规则考量。'
+  return '综合评分已完成，但没有规则明确授予“允许制定计划”，系统按安全默认值维持观察。'
+}
+
 function logout() {
   localStorage.removeItem('accessToken')
   location.assign('/login')
@@ -633,7 +689,21 @@ onMounted(async () => {
         <section class="analysis-actions"><div><h2>策略与规则配置</h2><p>草稿可编辑，发布版本不可变；规则仅允许白名单结构化 DSL</p></div><el-button @click="newStrategy">新建策略</el-button></section>
         <section class="strategy-workspace">
           <aside class="history-card strategy-list"><h3>我的策略</h3><p v-if="!strategies.length" class="empty">暂无策略</p><button v-for="item in strategies" :key="item.id" :class="{ active: selectedStrategy?.id === item.id }" @click="selectStrategy(item)"><b>{{ item.name }}</b><small>{{ item.strategyKey }} · v{{ item.latestVersion }} · {{ item.status }}</small></button></aside>
-          <article class="history-card strategy-editor"><el-input v-model="strategyName" placeholder="策略名称"/><el-input v-model="strategyJson" type="textarea" :rows="22" spellcheck="false"/><div class="strategy-actions"><el-button type="primary" :loading="strategySaving" @click="saveStrategy">保存草稿</el-button><el-button :disabled="!selectedStrategy" @click="validateStrategy">校验 DSL</el-button><el-button :disabled="!selectedStrategy || !selected" @click="simulateStrategy">模拟 {{ selected?.name }}</el-button><el-button type="success" :disabled="!selectedStrategy" @click="publishStrategy">发布新版本</el-button></div><el-alert v-if="strategyValidation" :type="strategyValidation.valid ? 'success' : 'error'" :title="strategyValidation.valid ? '配置校验通过' : `校验失败：${strategyValidation.errors.join('；')}`" :closable="false"/><div v-if="strategySimulation" class="strategy-simulation"><b>模拟结果：{{ strategySimulation.status }} · {{ strategySimulation.permission }}</b><span>评分 {{ strategySimulation.score }} · 仓位上限 {{ strategySimulation.positionLimitPct ?? '无' }}</span><small>规则命中 {{ strategySimulation.riskAdjustments?.length || 0 }} 项，结果未写入正式分析历史</small></div></article>
+          <article class="history-card strategy-editor"><el-input v-model="strategyName" placeholder="策略名称"/><el-input v-model="strategyJson" type="textarea" :rows="22" spellcheck="false"/><div class="strategy-actions"><el-button type="primary" :loading="strategySaving" @click="saveStrategy">保存草稿</el-button><el-button :disabled="!selectedStrategy" @click="validateStrategy">校验 DSL</el-button><el-button :disabled="!selectedStrategy || !selected" @click="simulateStrategy">模拟 {{ selected?.name }}</el-button><el-button type="success" :disabled="!selectedStrategy" @click="publishStrategy">发布新版本</el-button></div><el-alert v-if="strategyValidation" :type="strategyValidation.valid ? 'success' : 'error'" :title="strategyValidation.valid ? '配置校验通过' : `校验失败：${strategyValidation.errors.join('；')}`" :closable="false"/>
+            <section v-if="strategySimulation" class="strategy-simulation-detail">
+              <header><div><b>模拟结果：{{ strategySimulation.status }} · {{ permissionText(strategySimulation.permission) }}</b><span>评分 {{ strategySimulation.score ?? '—' }} · 评级 {{ strategySimulation.rating ?? '—' }} · 置信度 {{ strategySimulation.confidence == null ? '—' : `${Math.round(strategySimulation.confidence * 100)}%` }}</span></div><strong>{{ strategySimulation.positionLimitPct == null ? '未设置仓位上限' : `仓位上限 ${strategySimulation.positionLimitPct}%` }}</strong></header>
+              <p class="simulation-conclusion">{{ simulationConclusion(strategySimulation) }}</p>
+              <template v-if="strategySimulation.status === 'COMPLETED'">
+                <div class="simulation-section"><h4>评分维度</h4><div class="simulation-dimensions"><article v-for="dimension in strategySimulation.dimensions" :key="dimension.id"><span>{{ strategyTerm(dimension.id) }}</span><b>{{ dimension.score }} 分</b><el-progress :percentage="dimension.score" :show-text="false"/><small>{{ dimension.components.map((item: any) => `${strategyTerm(item.indicator)} ${item.score}分`).join(' · ') }}</small></article></div></div>
+                <div class="simulation-section"><h4>多周期考量</h4><div class="simulation-timeframes"><article v-for="item in strategySimulation.multiTimeframe" :key="item.timeframe"><b>{{ item.timeframe }}</b><span :class="item.trend.toLowerCase()">{{ trendText(item.trend) }}</span><small>强度 {{ (item.strength * 100).toFixed(2) }}%</small></article></div></div>
+                <div class="simulation-section"><h4>规则与风险</h4><p v-if="!strategySimulation.riskAdjustments?.length" class="empty">没有规则产生风险修正；若结果仍为“观察”，表示没有规则明确授予计划许可。</p><div v-for="(action, index) in strategySimulation.riskAdjustments" :key="`${action.ruleId}-${index}`" class="simulation-rule"><b>{{ strategyRule(action.ruleId) }}</b><span>{{ actionText(action) }}</span></div><small class="rule-count">共评估 {{ strategySimulation.ruleExecutionTrace?.length || 0 }} 条规则，命中 {{ strategySimulation.ruleExecutionTrace?.filter((item: any) => item.matched).length || 0 }} 条。</small></div>
+                <div class="simulation-section"><h4>数据质量</h4><div class="simulation-evidence"><span>综合质量 {{ Math.round(strategySimulation.dataQuality * 100) }}%</span><span v-for="item in strategySimulation.dataEvidence" :key="item.timeframe">{{ item.timeframe }}：{{ item.source }} · {{ item.fallbackUsed ? '已降级' : '主数据源' }} · {{ item.stale ? '数据过期' : '时效正常' }}</span></div></div>
+                <details><summary>查看全部指标计算值（{{ strategySimulation.explanation?.length || 0 }} 项）</summary><div class="simulation-raw-list"><div v-for="item in strategySimulation.explanation" :key="item.id"><b>{{ strategyTerm(item.id) }}</b><span>{{ item.plugin }} · {{ item.timeframe }}</span><code>{{ item.value }}</code></div></div></details>
+                <details><summary>查看规则逐条判断</summary><pre>{{ JSON.stringify(strategySimulation.ruleExecutionTrace, null, 2) }}</pre></details>
+              </template>
+              <small class="simulation-footnote">草稿模拟结果未写入正式分析历史，也不构成买卖建议。</small>
+            </section>
+          </article>
         </section>
         <section v-if="selectedStrategy" class="strategy-meta-grid">
           <article class="history-card"><h3>发布版本</h3><p v-if="!strategyVersions.length" class="empty">尚未发布版本</p><div v-for="version in strategyVersions" :key="version.id" class="strategy-version-row"><span><b>v{{ version.versionNo }}</b><small>{{ version.publishedAt }} · {{ version.configHash.slice(0, 12) }}</small></span><el-button size="small" @click="rollbackStrategy(version.versionNo)">回滚到此版本</el-button></div></article>
