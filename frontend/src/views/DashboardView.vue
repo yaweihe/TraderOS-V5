@@ -32,6 +32,7 @@ const screenshotFiles = ref<any[]>([])
 const importResult = ref<any>()
 const importing = ref(false)
 const holdingFiles = ref<any[]>([])
+const holdingCapturedAt = ref(`${new Date(Date.now() - new Date().getTimezoneOffset() * 60000).toISOString().slice(0, 10)}T15:30:00`)
 const holdingImportResult = ref<any>()
 const holdingImporting = ref(false)
 const holdingSnapshots = ref<any[]>([])
@@ -237,6 +238,7 @@ async function importHoldingSnapshot() {
   if (!file) return ElMessage.warning('请选择持仓截图')
   const form = new FormData()
   form.append('file', file)
+  form.append('capturedAt', holdingCapturedAt.value)
   holdingImporting.value = true
   try {
     const response = await api.post('/holding-snapshots/imports', form)
@@ -319,7 +321,10 @@ function reviewLabel(value: string) {
   return ({ NORMAL_T: '正 T', REVERSE_T: '倒 T', PERIOD_CROSS_DAY: '区间跨日', SUCCESS: '成功', FAILED: '失败',
     GOOD_TIMING: '买卖点较好', CHASE_SUCCESS: '追涨成功', CHASE_FAILED: '追涨失败',
     STOP_EFFECTIVE: '有效止损', PANIC_SELL: '疑似杀跌', NEUTRAL: '中性',
-    UNAVAILABLE: '行情不足' } as Record<string, string>)[value] || value
+    UNAVAILABLE: '行情不足', POSITION_UNAVAILABLE: '仓位数据不足', PLAN_EXCEEDED: '超过计划仓位',
+    DAILY_OVERWEIGHT: '单日累计仓位偏重', OVERWEIGHT_TRADE: '单笔仓位过重',
+    HIGH_CONCENTRATION: '个股集中度过高', MODERATE_POSITION: '仓位适中',
+    CONTROLLED_POSITION: '仓位可控' } as Record<string, string>)[value] || value
 }
 
 function pairTimeline(pair: any) {
@@ -419,7 +424,7 @@ onMounted(async () => {
           </div>
         </section>
         <section class="upload-card">
-          <div><h3>上传持仓快照</h3><p>识别券商持仓表格并保存当前仓位，不会自动生成买卖成交。</p></div>
+          <div><h3>上传持仓快照</h3><p>建议上传交易日收盘后的最新快照，并选择截图实际生成时间。</p><el-date-picker v-model="holdingCapturedAt" type="datetime" value-format="YYYY-MM-DDTHH:mm:ss" placeholder="选择快照生成时间"/></div>
           <el-upload v-model:file-list="holdingFiles" drag :limit="1" :auto-upload="false" accept="image/png,image/jpeg">
             <div class="upload-copy">拖入持仓截图，或点击选择文件</div>
             <template #tip><small>截图需包含证券代码、名称、持仓数量、成本价、当前价和市值表头</small></template>
@@ -435,7 +440,7 @@ onMounted(async () => {
           <h3>持仓快照历史</h3>
           <p v-if="!holdingSnapshots.length" class="empty">暂无持仓快照</p>
           <details v-for="snapshot in holdingSnapshots" :key="snapshot.id">
-            <summary>{{ snapshot.capturedAt }} · {{ snapshot.positions.length }} 项持仓</summary>
+            <summary>{{ snapshot.capturedAt }} · 总资产 {{ snapshot.totalAssets ?? '待补充' }}{{ snapshot.totalAssetsEstimated ? '（估算）' : '' }} · {{ snapshot.positions.length }} 项持仓</summary>
             <el-table :data="snapshot.positions" size="small">
               <el-table-column prop="symbol" label="代码" width="90"/>
               <el-table-column prop="name" label="名称" min-width="110"/>
@@ -481,7 +486,7 @@ onMounted(async () => {
           <section class="history-card"><h3>复盘摘要</h3><p>{{ dailyReview.result.summary }}</p></section>
           <section class="history-card"><div class="review-section-title"><h3>区间内成交配对</h3><el-button v-if="dailyReview.result.tradePairs?.length > 10" text @click="tradePairsExpanded = !tradePairsExpanded">{{ tradePairsExpanded ? '收起' : `展开全部（${dailyReview.result.tradePairs.length}）` }}⌄</el-button></div><p v-if="!dailyReview.result.tradePairs?.length" class="empty">没有可配对的区间买卖</p><div v-for="group in visibleGroups(dailyReview.result.tradePairs, ['buyTime', 'sellTime'], tradePairsExpanded, 10)" :key="group.symbol" class="symbol-group"><h4>{{ group.name }} <small>{{ group.symbol }} · {{ group.items.length }} 组配对</small></h4><div v-for="(pair, index) in group.items" :key="`${group.symbol}-${index}`" class="history-row"><span>{{ reviewLabel(pair.type) }}<small>{{ pairTimeline(pair) }}</small></span><b>{{ pair.quantity }} 股 · 净盈亏 {{ pair.netProfit }}</b><time>{{ reviewLabel(pair.result) }} · 费用 {{ pair.allocatedFee }}</time></div></div></section>
           <section class="history-card"><div class="review-section-title"><h3>跨日成交配对</h3><el-button v-if="dailyReview.result.crossDayPairs?.length > 10" text @click="crossDayPairsExpanded = !crossDayPairsExpanded">{{ crossDayPairsExpanded ? '收起' : `展开全部（${dailyReview.result.crossDayPairs.length}）` }}⌄</el-button></div><p v-if="!dailyReview.result.crossDayPairs?.length" class="empty">没有可匹配历史成本的跨日卖出</p><div v-for="group in visibleGroups(dailyReview.result.crossDayPairs, ['buyTime', 'sellTime'], crossDayPairsExpanded, 10)" :key="group.symbol" class="symbol-group"><h4>{{ group.name }} <small>{{ group.symbol }} · {{ group.items.length }} 组配对</small></h4><div v-for="(pair, index) in group.items" :key="`cross-${group.symbol}-${index}`" class="history-row"><span>隔日交易<small>{{ pair.buyTime }} 买入 → {{ pair.sellTime }} 卖出</small></span><b>{{ pair.quantity }} 股 · 净盈亏 {{ pair.netProfit }}</b><time>持有 {{ pair.holdingDays }} 天 · {{ reviewLabel(pair.result) }}</time></div></div></section>
-          <section class="history-card"><div class="review-section-title"><h3>买卖点与行为分析</h3><el-button v-if="dailyReview.result.timingAnalysis?.length > 5" text @click="timingExpanded = !timingExpanded">{{ timingExpanded ? '收起' : `展开全部（${dailyReview.result.timingAnalysis.length}）` }}⌄</el-button></div><p v-if="!dailyReview.result.timingAnalysis?.length" class="empty">暂无成交分析</p><div v-for="group in visibleGroups(dailyReview.result.timingAnalysis, ['tradedAt'], timingExpanded, 5)" :key="group.symbol" class="symbol-group"><h4>{{ group.name }} <small>{{ group.symbol }} · {{ group.items.length }} 笔成交</small></h4><div v-for="(item, index) in group.items" :key="`${group.symbol}-${item.tradedAt}-${index}`" class="history-row"><span>{{ item.side === 'BUY' ? '买入' : '卖出' }}<small>{{ item.tradedAt }} · {{ item.price }}</small></span><b>{{ reviewLabel(item.label) }}</b><time>{{ item.rangePosition == null ? '缺少同日分钟行情' : `日内位置 ${item.rangePosition}` }}</time></div></div></section>
+          <section class="history-card"><div class="review-section-title"><h3>买卖点与行为分析</h3><el-button v-if="dailyReview.result.timingAnalysis?.length > 5" text @click="timingExpanded = !timingExpanded">{{ timingExpanded ? '收起' : `展开全部（${dailyReview.result.timingAnalysis.length}）` }}⌄</el-button></div><p v-if="!dailyReview.result.timingAnalysis?.length" class="empty">暂无成交分析</p><div v-for="group in visibleGroups(dailyReview.result.timingAnalysis, ['tradedAt'], timingExpanded, 5)" :key="group.symbol" class="symbol-group"><h4>{{ group.name }} <small>{{ group.symbol }} · {{ group.items.length }} 笔成交</small></h4><div v-for="(item, index) in group.items" :key="`${group.symbol}-${item.tradedAt}-${index}`" class="history-row"><span>{{ item.side === 'BUY' ? '买入' : '卖出' }}<small>{{ item.tradedAt }} · {{ item.price }}</small></span><b class="timing-metrics">金额 {{ item.amount }} 元<small>{{ item.accountPositionPct == null ? '成交占比数据不足' : `成交占总资产 ${item.accountPositionPct}%` }} · {{ item.snapshotPositionPct == null ? '快照仓位不足' : `快照个股仓位 ${item.snapshotPositionPct}%` }}</small></b><time>{{ reviewLabel(item.label) }} · {{ reviewLabel(item.positionLabel) }}<small>{{ item.rangePosition == null ? '缺少同日分钟行情' : `日内位置 ${item.rangePosition}` }} · {{ item.positionDataQuality === 'EXACT' ? '成交前快照' : item.positionDataQuality === 'ESTIMATED' ? '同日快照估算' : '仓位数据不足' }}</small></time></div></div></section>
           <section v-if="dailyReview.result.operationScore" class="history-card"><h3>评分构成</h3><div class="score-breakdown"><span>盈亏结果 {{ dailyReview.result.operationScore.profitability }}/30</span><span>T 执行 {{ dailyReview.result.operationScore.tExecution }}/30</span><span>买卖点 {{ dailyReview.result.operationScore.timing }}/25</span><span>计划纪律 {{ dailyReview.result.operationScore.discipline }}/15</span></div><p>{{ dailyReview.result.operationScore.explanation }}</p></section>
           <section class="history-card"><h3>发现与归因</h3><div v-for="item in dailyReview.result.findings" :key="item.category + item.message" class="history-row"><span>{{ item.category }}<small>{{ item.factRefs.join(' · ') }}</small></span><b>{{ item.message }}</b><time>{{ item.level }}</time></div></section>
           <section class="history-card"><h3>下一步改进</h3><p v-for="action in dailyReview.result.actions" :key="action">• {{ action }}</p></section>

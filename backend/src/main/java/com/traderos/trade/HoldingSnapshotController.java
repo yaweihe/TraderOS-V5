@@ -43,15 +43,20 @@ public class HoldingSnapshotController {
     @PostMapping(value = "/imports", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
     @Transactional
     public ApiResponse<SnapshotResult> upload(@AuthenticationPrincipal UserPrincipal user,
-                                               @RequestPart("file") MultipartFile file) {
+                                               @RequestPart("file") MultipartFile file,
+                                               @RequestPart(value = "capturedAt", required = false) String capturedAtValue) {
         validate(file);
+        LocalDateTime capturedAt = capturedAtValue == null || capturedAtValue.isBlank()
+                ? LocalDateTime.now() : parseCapturedAt(capturedAtValue);
         String fileHash = hash(file);
         Optional<Long> existing = jdbc.sql("select id from holding_snapshots where user_id=:userId and file_hash=:hash")
                 .param("userId", user.id()).param("hash", fileHash).query(Long.class).optional();
         if (existing.isPresent()) {
+            jdbc.sql("update holding_snapshots set captured_at=:capturedAt where id=:id and user_id=:userId")
+                    .param("capturedAt", capturedAt).param("id", existing.get()).param("userId", user.id()).update();
             int count = itemCount(existing.get());
             return ApiResponse.ok(new SnapshotResult(existing.get(), "DUPLICATE", BigDecimal.ONE, count,
-                    List.of("这张持仓截图已经导入过，不会重复保存")));
+                    List.of("这张持仓截图已经导入过，快照时间已更新")));
         }
 
         JsonNode recognized = recognize(file);
@@ -61,10 +66,12 @@ public class HoldingSnapshotController {
         if (!recognized.path("autoSaveEligible").asBoolean() || !positions.isArray() || positions.isEmpty())
             throw new ResponseStatusException(HttpStatus.UNPROCESSABLE_ENTITY, "holding fields need confirmation");
 
-        LocalDateTime capturedAt = LocalDateTime.now();
-        long snapshotId = insertSnapshot(user.id(), fileHash, capturedAt);
+        AccountAssets assets = accountAssets(recognized.path("fields"), positions);
+        long snapshotId = insertSnapshot(user.id(), fileHash, capturedAt, assets);
         positions.forEach(position -> insertItem(snapshotId, capturedAt.toLocalDate(), position));
-        List<String> warnings = List.of("持仓快照已保存；逐笔成交时间和手续费仍需手工补充或上传成交明细");
+        List<String> warnings = assets.estimated()
+                ? List.of("账户总资产按持仓市值与仓位占比估算", "逐笔成交时间和手续费仍需手工补充或上传成交明细")
+                : List.of("持仓快照已保存；逐笔成交时间和手续费仍需手工补充或上传成交明细");
         return ApiResponse.ok(new SnapshotResult(snapshotId, "SAVED",
                 recognized.path("confidence").decimalValue(), positions.size(), warnings));
     }
@@ -74,11 +81,11 @@ public class HoldingSnapshotController {
     public ApiResponse<List<SnapshotView>> snapshots(@AuthenticationPrincipal UserPrincipal user,
                                                       @RequestParam(defaultValue = "20") int limit) {
         int safeLimit = Math.max(1, Math.min(limit, 100));
-        List<SnapshotHeader> headers = jdbc.sql("select id,captured_at from holding_snapshots " +
+        List<SnapshotHeader> headers = jdbc.sql("select id,captured_at,total_assets,total_assets_estimated from holding_snapshots " +
                         "where user_id=:userId order by captured_at desc limit :limit")
                 .param("userId", user.id()).param("limit", safeLimit).query(SnapshotHeader.class).list();
         return ApiResponse.ok(headers.stream().map(header -> new SnapshotView(
-                header.id(), header.capturedAt(), items(header.id()))).toList());
+                header.id(), header.capturedAt(), header.totalAssets(), header.totalAssetsEstimated(), items(header.id()))).toList());
     }
 
     private JsonNode recognize(MultipartFile file) {
@@ -100,11 +107,31 @@ public class HoldingSnapshotController {
         }
     }
 
-    private long insertSnapshot(long userId, String fileHash, LocalDateTime capturedAt) {
+    private long insertSnapshot(long userId, String fileHash, LocalDateTime capturedAt, AccountAssets assets) {
         var keyHolder = new GeneratedKeyHolder();
-        jdbc.sql("insert into holding_snapshots(user_id,source,file_hash,captured_at) values (:userId,'SCREENSHOT_OCR',:hash,:capturedAt)")
-                .param("userId", userId).param("hash", fileHash).param("capturedAt", capturedAt).update(keyHolder, "id");
+        jdbc.sql("insert into holding_snapshots(user_id,source,file_hash,captured_at,total_assets,total_assets_estimated) " +
+                        "values (:userId,'SCREENSHOT_OCR',:hash,:capturedAt,:totalAssets,:estimated)")
+                .param("userId", userId).param("hash", fileHash).param("capturedAt", capturedAt)
+                .param("totalAssets", assets.totalAssets()).param("estimated", assets.estimated()).update(keyHolder, "id");
         return Objects.requireNonNull(keyHolder.getKey()).longValue();
+    }
+
+    private static AccountAssets accountAssets(JsonNode fields, JsonNode positions) {
+        BigDecimal exact = nullableDecimal(fields, "totalAssets");
+        if (exact != null && exact.signum() > 0) return new AccountAssets(exact, false);
+        BigDecimal marketValue = BigDecimal.ZERO;
+        BigDecimal positionPct = BigDecimal.ZERO;
+        for (JsonNode position : positions) {
+            BigDecimal value = nullableDecimal(position, "marketValue");
+            BigDecimal pct = nullableDecimal(position, "positionPct");
+            if (value != null && pct != null) {
+                marketValue = marketValue.add(value);
+                positionPct = positionPct.add(pct);
+            }
+        }
+        BigDecimal estimated = positionPct.signum() == 0 ? null
+                : marketValue.multiply(new BigDecimal("100")).divide(positionPct, 4, java.math.RoundingMode.HALF_UP);
+        return new AccountAssets(estimated, true);
     }
 
     private void insertItem(long snapshotId, LocalDate capturedDate, JsonNode item) {
@@ -159,6 +186,13 @@ public class HoldingSnapshotController {
             throw new ResponseStatusException(HttpStatus.UNSUPPORTED_MEDIA_TYPE, "unsupported image type");
     }
 
+    private static LocalDateTime parseCapturedAt(String value) {
+        try { return LocalDateTime.parse(value); }
+        catch (Exception exception) {
+            throw new ResponseStatusException(HttpStatus.UNPROCESSABLE_ENTITY, "invalid snapshot capturedAt");
+        }
+    }
+
     private static String hash(MultipartFile file) {
         try {
             return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(file.getBytes()));
@@ -169,8 +203,10 @@ public class HoldingSnapshotController {
 
     public record SnapshotResult(long snapshotId, String status, BigDecimal confidence, int positionCount,
                                  List<String> warnings) {}
-    private record SnapshotHeader(long id, LocalDateTime capturedAt) {}
-    public record SnapshotView(long id, LocalDateTime capturedAt, List<HoldingItemView> positions) {}
+    private record AccountAssets(BigDecimal totalAssets, boolean estimated) {}
+    private record SnapshotHeader(long id, LocalDateTime capturedAt, BigDecimal totalAssets, boolean totalAssetsEstimated) {}
+    public record SnapshotView(long id, LocalDateTime capturedAt, BigDecimal totalAssets,
+                               boolean totalAssetsEstimated, List<HoldingItemView> positions) {}
     public record HoldingItemView(String symbol, String name, BigDecimal quantity, BigDecimal availableQuantity,
                                   BigDecimal costPrice, BigDecimal currentPrice, BigDecimal marketValue,
                                   BigDecimal profitLoss, BigDecimal profitLossPct, BigDecimal positionPct,

@@ -61,6 +61,22 @@ class DailyReviewEngineTest(unittest.TestCase):
         self.assertIsInstance(result["operationScore"]["total"], int)
         self.assertTrue(any(item["category"] == "追涨" for item in result["findings"]))
 
+    def test_trade_amount_and_snapshot_position_are_in_timing_analysis(self):
+        trade = ReviewTrade(symbol="300759", name="康龙化成", side="BUY", price="43.57", quantity=200,
+                            fee="5.09", tradedAt="2026-08-07T10:25:51", tradePlanId=1,
+                            plannedPositionPct="4", amount="8714", accountTotalAssets="380138.32",
+                            accountPositionPct="2.2923", snapshotPositionPct="4.76",
+                            positionDataQuality="ESTIMATED")
+        facts = DailyReviewFacts(reviewDate="2026-08-07", tradeCount=1, buyAmount="8714", sellAmount=0,
+                                 totalFee="5.09", plannedTradeCount=1, holdingCount=1,
+                                 holdingMarketValue="18112", holdingProfitLoss="331.82", trades=[trade])
+        result = DailyReviewEngine().generate(facts)
+        timing = result["timingAnalysis"][0]
+        self.assertEqual("8714.00", timing["amount"])
+        self.assertEqual("2.2923", timing["accountPositionPct"])
+        self.assertEqual("4.7600", timing["snapshotPositionPct"])
+        self.assertEqual("PLAN_EXCEEDED", timing["positionLabel"])
+
     def test_screenshot_trade_sequence_keeps_local_times_and_reverse_t_order(self):
         trades = [
             ReviewTrade(symbol="000657", name="中钨高新", side="BUY", price="64.150", quantity=100,

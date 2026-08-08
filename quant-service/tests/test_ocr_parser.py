@@ -144,6 +144,7 @@ class TradeScreenshotParserTest(unittest.TestCase):
 class HoldingScreenshotParserTest(unittest.TestCase):
     def test_multiple_holding_rows_are_parsed_without_creating_trades(self):
         headers = [
+            line("总资产", x=20, y=40), line("380138.32", x=120, y=40),
             line("证券代码", x=40, y=100), line("证券名称", x=140, y=100),
             line("持仓数量", x=260, y=100), line("可用数量", x=350, y=100),
             line("冻结数量", x=440, y=100), line("参考成本价", x=540, y=100),
@@ -166,6 +167,7 @@ class HoldingScreenshotParserTest(unittest.TestCase):
         self.assertEqual(1, len(result["fields"]["positions"]))
         self.assertEqual("002281", result["fields"]["positions"][0]["symbol"])
         self.assertEqual("1", result["fields"]["positions"][0]["holdingDays"])
+        self.assertEqual("380138.32", result["fields"]["totalAssets"])
         self.assertIn("逐笔成交时间和手续费", result["warnings"][0])
 
 

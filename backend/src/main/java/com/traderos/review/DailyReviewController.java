@@ -172,8 +172,9 @@ public class DailyReviewController {
     /** 仅传递复盘计算必需的结构化成交字段，不包含用户身份、备注和截图信息。 */
     private ArrayNode tradeDetails(long userId, LocalDateTime start, LocalDateTime end) {
         ArrayNode rows = mapper.createArrayNode();
-        jdbc.sql("select s.symbol,s.name,r.side,r.price,r.quantity,r.fee,r.traded_at,r.trade_plan_id " +
+        jdbc.sql("select s.symbol,s.name,r.side,r.price,r.quantity,r.fee,r.traded_at,r.trade_plan_id,p.planned_position_pct " +
                         "from trade_records r join stocks s on s.id=r.stock_id " +
+                        "left join trade_plans p on p.id=r.trade_plan_id " +
                         "where r.user_id=:userId and r.traded_at>=:start and r.traded_at<:end order by r.traded_at,r.id")
                 .param("userId", userId).param("start", start).param("end", end)
                 .query((rs, rowNum) -> {
@@ -185,10 +186,40 @@ public class DailyReviewController {
                             .put("tradedAt", rs.getString("traded_at").replace(' ', 'T'));
                     Long planId = rs.getObject("trade_plan_id", Long.class);
                     if (planId == null) row.putNull("tradePlanId"); else row.put("tradePlanId", planId);
+                    BigDecimal plannedPct = rs.getBigDecimal("planned_position_pct");
+                    if (plannedPct == null) row.putNull("plannedPositionPct"); else row.put("plannedPositionPct", plannedPct);
+                    addPositionImpact(userId, row, LocalDateTime.parse(rs.getString("traded_at").replace(' ', 'T')));
                     rows.add(row);
                     return null;
                 }).list();
         return rows;
+    }
+
+    /** 使用成交前最近快照；没有前置快照时，仅使用同一交易日的后置快照并标记估算。 */
+    private void addPositionImpact(long userId, ObjectNode trade, LocalDateTime tradedAt) {
+        AccountSnapshot snapshot = jdbc.sql("select h.total_assets,h.total_assets_estimated,h.captured_at,i.position_pct " +
+                        "from holding_snapshots h left join holding_snapshot_items i on i.snapshot_id=h.id and i.symbol=:symbol " +
+                        "where h.user_id=:userId and h.total_assets>0 " +
+                        "and (h.captured_at<=:tradedAt or date(h.captured_at)=date(:tradedAt)) " +
+                        "order by case when h.captured_at<=:tradedAt then 0 else 1 end," +
+                        "case when h.captured_at<=:tradedAt then h.captured_at end desc," +
+                        "case when h.captured_at>:tradedAt then h.captured_at end asc limit 1")
+                .param("symbol", trade.path("symbol").asText()).param("userId", userId).param("tradedAt", tradedAt)
+                .query(AccountSnapshot.class).optional().orElse(null);
+        BigDecimal amount = trade.path("price").decimalValue().multiply(trade.path("quantity").decimalValue());
+        trade.put("amount", amount);
+        if (snapshot == null) {
+            trade.putNull("accountTotalAssets").putNull("accountPositionPct").putNull("snapshotPositionPct")
+                    .put("positionDataQuality", "UNAVAILABLE");
+            return;
+        }
+        BigDecimal impact = amount.multiply(new BigDecimal("100"))
+                .divide(snapshot.totalAssets(), 4, java.math.RoundingMode.HALF_UP);
+        boolean estimated = snapshot.totalAssetsEstimated() || snapshot.capturedAt().isAfter(tradedAt);
+        trade.put("accountTotalAssets", snapshot.totalAssets()).put("accountPositionPct", impact)
+                .put("positionDataQuality", estimated ? "ESTIMATED" : "EXACT");
+        if (snapshot.positionPct() == null) trade.putNull("snapshotPositionPct");
+        else trade.put("snapshotPositionPct", snapshot.positionPct());
     }
 
     /** 为当日卖出补充同标的历史成交，用于还原跨日持仓成本；不包含与当日卖出无关的标的。 */
@@ -310,6 +341,8 @@ public class DailyReviewController {
 
     private record TradeFacts(long tradeCount, BigDecimal buyAmount, BigDecimal sellAmount, BigDecimal totalFee) {}
     private record HoldingFacts(long holdingCount, BigDecimal holdingMarketValue, BigDecimal holdingProfitLoss) {}
+    private record AccountSnapshot(BigDecimal totalAssets, boolean totalAssetsEstimated,
+                                   LocalDateTime capturedAt, BigDecimal positionPct) {}
     private enum ReviewType { DAILY, WEEKLY, MONTHLY }
     private record ReviewRange(ReviewType type, LocalDate start, LocalDate end) {}
     public record ReviewView(long id, String reviewType, LocalDate reviewDate, LocalDate reviewEndDate,

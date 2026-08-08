@@ -23,6 +23,12 @@ class ReviewTrade(BaseModel):
     fee: Decimal = Field(ge=0)
     tradedAt: datetime
     tradePlanId: Optional[int] = None
+    plannedPositionPct: Optional[Decimal] = None
+    amount: Optional[Decimal] = None
+    accountTotalAssets: Optional[Decimal] = None
+    accountPositionPct: Optional[Decimal] = None
+    snapshotPositionPct: Optional[Decimal] = None
+    positionDataQuality: str = "UNAVAILABLE"
 
 
 class ReviewBar(BaseModel):
@@ -221,6 +227,28 @@ class DailyReviewEngine:
             elif (trade.side == "BUY" and position <= Decimal("0.3")) or (trade.side == "SELL" and position >= Decimal("0.7")):
                 label = "GOOD_TIMING"
             results.append(self._timing_row(trade, label, position, momentum, future_return))
+        cumulative_buy_pct: dict[str, Decimal] = defaultdict(lambda: ZERO)
+        for item in results:
+            impact = Decimal(item["accountPositionPct"]) if item["accountPositionPct"] is not None else None
+            snapshot_pct = Decimal(item["snapshotPositionPct"]) if item["snapshotPositionPct"] is not None else None
+            planned_pct = Decimal(item["plannedPositionPct"]) if item["plannedPositionPct"] is not None else None
+            if impact is None:
+                item["positionLabel"] = "POSITION_UNAVAILABLE"
+                continue
+            if item["side"] == "BUY":
+                cumulative_buy_pct[item["symbol"]] += impact
+            if planned_pct is not None and snapshot_pct is not None and snapshot_pct > planned_pct:
+                item["positionLabel"] = "PLAN_EXCEEDED"
+            elif item["side"] == "BUY" and cumulative_buy_pct[item["symbol"]] > Decimal("15"):
+                item["positionLabel"] = "DAILY_OVERWEIGHT"
+            elif impact > Decimal("10"):
+                item["positionLabel"] = "OVERWEIGHT_TRADE"
+            elif snapshot_pct is not None and snapshot_pct > Decimal("20"):
+                item["positionLabel"] = "HIGH_CONCENTRATION"
+            elif impact > Decimal("5"):
+                item["positionLabel"] = "MODERATE_POSITION"
+            else:
+                item["positionLabel"] = "CONTROLLED_POSITION"
         return results
 
     def _metrics(self, pairs: list[dict], cross_day_pairs: list[dict], turnover: Decimal, fee_rate: Decimal,
@@ -252,7 +280,10 @@ class DailyReviewEngine:
         profitability = 30 if net > 0 else (10 if net < 0 else 20)
         execution = int((success_rate * 30).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
         timing_score = 15 if not available else round(good / len(available) * 25)
-        discipline = round(min(plan_coverage, Decimal("1")) * 15)
+        position_warnings = sum(item["positionLabel"] in
+                                {"PLAN_EXCEEDED", "DAILY_OVERWEIGHT", "OVERWEIGHT_TRADE", "HIGH_CONCENTRATION"}
+                                for item in timing)
+        discipline = max(0, round(min(plan_coverage, Decimal("1")) * 15) - min(5, position_warnings * 2))
         total = profitability + execution + timing_score + discipline
         grade = "A" if total >= 85 else "B" if total >= 70 else "C" if total >= 60 else "D"
         return {"total": total, "grade": grade, "profitability": profitability, "tExecution": execution,
@@ -281,6 +312,20 @@ class DailyReviewEngine:
         if panic:
             findings.append({"level": "WARNING", "category": "杀跌", "message": f"发现 {panic} 次低位卖出后价格修复。", "factRefs": ["trades", "marketBars"]})
             actions.append("区分计划止损与盘中恐慌卖出，预先设置触发条件。")
+        position_warnings = sum(item["positionLabel"] in
+                                {"PLAN_EXCEEDED", "DAILY_OVERWEIGHT", "OVERWEIGHT_TRADE", "HIGH_CONCENTRATION"}
+                                for item in timing)
+        if position_warnings:
+            findings.append({"level": "WARNING", "category": "仓位",
+                             "message": f"发现 {position_warnings} 笔仓位偏重或超过计划的操作。",
+                             "factRefs": ["trades", "holdingSnapshots"]})
+            actions.append("下单前核对单笔资金占比、单股总仓位和计划仓位上限。")
+        missing_positions = sum(item["positionLabel"] == "POSITION_UNAVAILABLE" for item in timing)
+        if missing_positions:
+            findings.append({"level": "INFO", "category": "仓位数据",
+                             "message": f"有 {missing_positions} 笔成交缺少当日资产快照，无法评价仓位。",
+                             "factRefs": ["trades", "holdingSnapshots"]})
+            actions.append("补充对应交易日收盘后的最新资产快照，并填写快照实际生成时间。")
         if not actions:
             actions.append("继续完整记录成交时间、手续费和计划依据。")
         return findings, actions
@@ -290,6 +335,11 @@ class DailyReviewEngine:
                     momentum: Optional[Decimal], future_return: Optional[Decimal]) -> dict:
         return {"symbol": trade.symbol, "name": trade.name, "side": trade.side,
                 "tradedAt": trade.tradedAt.isoformat(), "price": str(trade.price), "label": label,
+                "amount": DailyReviewEngine._money(trade.amount or trade.price * trade.quantity),
+                "accountPositionPct": None if trade.accountPositionPct is None else str(trade.accountPositionPct.quantize(Decimal("0.0001"))),
+                "snapshotPositionPct": None if trade.snapshotPositionPct is None else str(trade.snapshotPositionPct.quantize(Decimal("0.0001"))),
+                "plannedPositionPct": None if trade.plannedPositionPct is None else str(trade.plannedPositionPct.quantize(Decimal("0.0001"))),
+                "positionDataQuality": trade.positionDataQuality,
                 "rangePosition": None if position is None else str(position.quantize(Decimal("0.0001"))),
                 "pre15mReturn": None if momentum is None else str(momentum.quantize(Decimal("0.0001"))),
                 "post30mReturn": None if future_return is None else str(future_return.quantize(Decimal("0.0001")))}

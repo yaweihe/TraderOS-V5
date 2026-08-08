@@ -364,7 +364,10 @@ class HoldingScreenshotParser:
     def parse(self, pages: Sequence[List[OcrLine]]) -> Dict[str, Any]:
         items = []
         confidences = []
+        total_assets = None
         for page in pages:
+            if total_assets is None:
+                total_assets = TradeScreenshotParser._value_after_label(page, "总资产")[0]
             headers = self._headers(page)
             if not all(key in headers for key in self.REQUIRED):
                 continue
@@ -382,9 +385,11 @@ class HoldingScreenshotParser:
             "status": "READY" if complete else "NEEDS_CONFIRMATION",
             "autoSaveEligible": complete and confidence >= 0.80,
             "confidence": confidence,
-            "fields": {"capturedAt": None, "positions": items},
+            "fields": {"capturedAt": None, "totalAssets": total_assets, "positions": items},
             "fieldConfidence": {},
-            "warnings": ["持仓截图不包含逐笔成交时间和手续费，请手工补充或上传成交明细"],
+            "warnings": (["未识别到账户总资产，仓位比例将使用持仓市值和仓位占比估算"]
+                         if total_assets is None else [])
+                        + ["持仓截图不包含逐笔成交时间和手续费，请手工补充或上传成交明细"],
         }
 
     def _headers(self, lines: Sequence[OcrLine]) -> Dict[str, OcrLine]:
