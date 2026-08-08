@@ -3,6 +3,7 @@ package com.traderos.review;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.traderos.auth.UserPrincipal;
 import com.traderos.common.ApiResponse;
 import org.springframework.beans.factory.annotation.Value;
@@ -90,12 +91,35 @@ public class DailyReviewController {
         int planned = jdbc.sql("select count(*) from trade_plans where user_id=:userId and created_at>=:start and created_at<:end")
                 .param("userId", userId).param("start", start).param("end", end).query(Integer.class).single();
         HoldingFacts holdings = latestHoldings(userId, end);
-        return mapper.createObjectNode().put("reviewDate", date.toString())
+        ObjectNode result = mapper.createObjectNode().put("reviewDate", date.toString())
                 .put("tradeCount", trades.tradeCount()).put("buyAmount", trades.buyAmount())
                 .put("sellAmount", trades.sellAmount()).put("totalFee", trades.totalFee())
                 .put("plannedTradeCount", planned).put("holdingCount", holdings.holdingCount())
                 .put("holdingMarketValue", holdings.holdingMarketValue())
                 .put("holdingProfitLoss", holdings.holdingProfitLoss());
+        result.set("trades", tradeDetails(userId, start, end));
+        return result;
+    }
+
+    /** 仅传递复盘计算必需的结构化成交字段，不包含用户身份、备注和截图信息。 */
+    private ArrayNode tradeDetails(long userId, LocalDateTime start, LocalDateTime end) {
+        ArrayNode rows = mapper.createArrayNode();
+        jdbc.sql("select s.symbol,s.name,r.side,r.price,r.quantity,r.fee,r.traded_at,r.trade_plan_id " +
+                        "from trade_records r join stocks s on s.id=r.stock_id " +
+                        "where r.user_id=:userId and r.traded_at>=:start and r.traded_at<:end order by r.traded_at,r.id")
+                .param("userId", userId).param("start", start).param("end", end)
+                .query((rs, rowNum) -> {
+                    ObjectNode row = mapper.createObjectNode()
+                            .put("symbol", rs.getString("symbol")).put("name", rs.getString("name"))
+                            .put("side", rs.getString("side")).put("price", rs.getBigDecimal("price"))
+                            .put("quantity", rs.getBigDecimal("quantity")).put("fee", rs.getBigDecimal("fee"))
+                            .put("tradedAt", rs.getTimestamp("traded_at").toLocalDateTime().toString());
+                    Long planId = rs.getObject("trade_plan_id", Long.class);
+                    if (planId == null) row.putNull("tradePlanId"); else row.put("tradePlanId", planId);
+                    rows.add(row);
+                    return null;
+                }).list();
+        return rows;
     }
 
     private HoldingFacts latestHoldings(long userId, LocalDateTime before) {

@@ -1,9 +1,35 @@
 from __future__ import annotations
 
-from decimal import Decimal
-from typing import List
+from collections import defaultdict, deque
+from datetime import datetime, timedelta
+from decimal import Decimal, ROUND_HALF_UP
+from typing import List, Optional
 
 from pydantic import BaseModel, Field
+
+
+ZERO = Decimal("0")
+MONEY = Decimal("0.01")
+
+
+class ReviewTrade(BaseModel):
+    """复盘所需的脱敏成交事实，不包含账户、备注或截图信息。"""
+
+    symbol: str
+    name: str
+    side: str
+    price: Decimal = Field(gt=0)
+    quantity: Decimal = Field(gt=0)
+    fee: Decimal = Field(ge=0)
+    tradedAt: datetime
+    tradePlanId: Optional[int] = None
+
+
+class ReviewBar(BaseModel):
+    timestamp: datetime
+    high: Decimal
+    low: Decimal
+    close: Decimal
 
 
 class DailyReviewFacts(BaseModel):
@@ -18,53 +44,189 @@ class DailyReviewFacts(BaseModel):
     holdingCount: int = Field(ge=0)
     holdingMarketValue: Decimal = Field(ge=0)
     holdingProfitLoss: Decimal
+    trades: list[ReviewTrade] = Field(default_factory=list)
+    marketBars: dict[str, list[ReviewBar]] = Field(default_factory=dict)
 
 
 class DailyReviewEngine:
-    """基于结构化事实生成确定性复盘；后续可替换 LLM Provider 而不改变结果契约。"""
+    """生成可追溯的成交配对、择时诊断和确定性操作评分。"""
 
-    MODEL = "local-deterministic-review-v1"
-    PROMPT_VERSION = "daily-review-v1"
+    MODEL = "local-deterministic-review-v2"
+    PROMPT_VERSION = "daily-review-v2"
 
     def generate(self, facts: DailyReviewFacts) -> dict:
         turnover = facts.buyAmount + facts.sellAmount
-        plan_coverage = Decimal(facts.plannedTradeCount) / Decimal(facts.tradeCount) if facts.tradeCount else Decimal("0")
-        fee_rate = facts.totalFee / turnover if turnover else Decimal("0")
-        findings: List[dict] = []
-        actions: List[str] = []
+        fee_rate = facts.totalFee / turnover if turnover else ZERO
+        plan_coverage = Decimal(facts.plannedTradeCount) / Decimal(facts.tradeCount) if facts.tradeCount else ZERO
+        pairs, unmatched = self._pair_trades(facts.trades)
+        timing = self._analyze_timing(facts)
+        metrics = self._metrics(pairs, turnover, fee_rate, plan_coverage)
+        score = self._score(facts, pairs, timing, plan_coverage)
+        findings, actions = self._findings(facts, metrics, timing)
 
         if facts.tradeCount == 0:
-            findings.append({"level": "INFO", "category": "执行", "message": "当日无成交，保持观察也是交易纪律的一部分。", "factRefs": ["tradeCount"]})
-            actions.append("确认无交易是否符合当日计划和市场权限。")
-        elif plan_coverage < Decimal("1"):
-            findings.append({"level": "WARNING", "category": "纪律", "message": "成交笔数高于当日计划数，存在计划外执行，需要逐笔核对。", "factRefs": ["tradeCount", "plannedTradeCount"]})
-            actions.append("为计划外成交补充入场依据、止损条件和复盘结论。")
+            summary = "当日无成交，未生成交易行为评分。"
         else:
-            findings.append({"level": "GOOD", "category": "纪律", "message": "当日成交数量未超过计划覆盖范围。", "factRefs": ["tradeCount", "plannedTradeCount"]})
-
-        if fee_rate > Decimal("0.003"):
-            findings.append({"level": "WARNING", "category": "成本", "message": "交易费用占成交额比例偏高，需要检查交易频率或费用录入。", "factRefs": ["totalFee", "buyAmount", "sellAmount"]})
-            actions.append("核对手续费，并评估是否存在可避免的频繁交易。")
-
-        if facts.holdingCount and facts.holdingProfitLoss < 0:
-            findings.append({"level": "INFO", "category": "持仓风险", "message": "最近持仓快照整体为浮亏，应逐项检查风险边界而非仅关注盈亏金额。", "factRefs": ["holdingCount", "holdingProfitLoss"]})
-            actions.append("检查每项持仓是否仍满足原计划和止损条件。")
-
-        if not actions:
-            actions.append("继续记录计划、成交依据和手续费，保持复盘数据完整。")
-
+            summary = (
+                f"当日 {facts.tradeCount} 笔成交，完成 {len(pairs)} 组日内配对，"
+                f"T 操作净盈亏 {metrics['tNetProfit']} 元，今日操作评分 {score['total']} 分。"
+            )
         return {
             "status": "COMPLETED",
             "model": self.MODEL,
             "promptVersion": self.PROMPT_VERSION,
-            "summary": f"当日共 {facts.tradeCount} 笔成交，计划覆盖 {facts.plannedTradeCount} 笔，最近快照包含 {facts.holdingCount} 项持仓。",
-            "metrics": {
-                "turnover": str(turnover),
-                "feeRate": str(fee_rate.quantize(Decimal('0.000001'))),
-                "planCoverage": str(plan_coverage.quantize(Decimal('0.0001'))),
-            },
+            "summary": summary,
+            "metrics": metrics,
+            "tradePairs": pairs,
+            "unmatchedTrades": unmatched,
+            "timingAnalysis": timing,
+            "operationScore": score,
             "findings": findings,
             "actions": actions,
-            "factRefs": ["tradeCount", "buyAmount", "sellAmount", "totalFee", "plannedTradeCount", "holdingCount", "holdingMarketValue", "holdingProfitLoss"],
-            "disclaimer": "复盘结果仅用于交易纪律管理，不构成投资建议。",
+            "factRefs": ["tradeCount", "trades", "totalFee", "plannedTradeCount", "marketBars", "holdingProfitLoss"],
+            "disclaimer": "复盘结果仅用于交易纪律管理，不构成投资建议。历史持仓成本缺失时，未配对卖出的实际盈亏不计算。",
         }
+
+    def _pair_trades(self, trades: list[ReviewTrade]) -> tuple[list[dict], list[dict]]:
+        """按股票和时间使用 FIFO 配对；先买后卖为正 T，先卖后买为倒 T。"""
+        pairs: list[dict] = []
+        unmatched: list[dict] = []
+        grouped: dict[str, list[ReviewTrade]] = defaultdict(list)
+        for trade in trades:
+            grouped[trade.symbol].append(trade)
+
+        for symbol, rows in grouped.items():
+            buys: deque[dict] = deque()
+            sells: deque[dict] = deque()
+            for trade in sorted(rows, key=lambda item: item.tradedAt):
+                own = buys if trade.side == "BUY" else sells
+                opposite = sells if trade.side == "BUY" else buys
+                remaining = trade.quantity
+                while remaining > 0 and opposite:
+                    opened = opposite[0]
+                    quantity = min(remaining, opened["remaining"])
+                    buy = trade if trade.side == "BUY" else opened["trade"]
+                    sell = opened["trade"] if trade.side == "BUY" else trade
+                    kind = "REVERSE_T" if trade.side == "BUY" else "NORMAL_T"
+                    buy_fee = buy.fee / buy.quantity * quantity
+                    sell_fee = sell.fee / sell.quantity * quantity
+                    gross = (sell.price - buy.price) * quantity
+                    net = gross - buy_fee - sell_fee
+                    pairs.append({
+                        "symbol": symbol, "name": trade.name, "type": kind,
+                        "quantity": str(quantity), "buyTime": buy.tradedAt.isoformat(),
+                        "sellTime": sell.tradedAt.isoformat(), "buyPrice": str(buy.price),
+                        "sellPrice": str(sell.price), "grossProfit": self._money(gross),
+                        "allocatedFee": self._money(buy_fee + sell_fee), "netProfit": self._money(net),
+                        "result": "SUCCESS" if net > 0 else "FAILED",
+                    })
+                    remaining -= quantity
+                    opened["remaining"] -= quantity
+                    if opened["remaining"] == 0:
+                        opposite.popleft()
+                if remaining > 0:
+                    own.append({"trade": trade, "remaining": remaining})
+            for queue in (buys, sells):
+                for item in queue:
+                    trade = item["trade"]
+                    unmatched.append({"symbol": symbol, "name": trade.name, "side": trade.side,
+                                      "quantity": str(item["remaining"]), "price": str(trade.price),
+                                      "tradedAt": trade.tradedAt.isoformat()})
+        return pairs, unmatched
+
+    def _analyze_timing(self, facts: DailyReviewFacts) -> list[dict]:
+        """用当日分钟线评估成交区间位置及成交前后走势；无同日行情时明确降级。"""
+        results: list[dict] = []
+        review_date = datetime.fromisoformat(facts.reviewDate).date()
+        for trade in sorted(facts.trades, key=lambda item: item.tradedAt):
+            bars = sorted([bar for bar in facts.marketBars.get(trade.symbol, [])
+                           if bar.timestamp.date() == review_date], key=lambda item: item.timestamp)
+            if not bars:
+                results.append(self._timing_row(trade, "UNAVAILABLE", None, None, None))
+                continue
+            day_high, day_low = max(bar.high for bar in bars), min(bar.low for bar in bars)
+            if trade.price < day_low * Decimal("0.95") or trade.price > day_high * Decimal("1.05"):
+                results.append(self._timing_row(trade, "UNAVAILABLE", None, None, None))
+                continue
+            position = (trade.price - day_low) / (day_high - day_low) if day_high > day_low else Decimal("0.5")
+            trade_time = trade.tradedAt.replace(tzinfo=None)
+            prior = [bar for bar in bars if trade_time - timedelta(minutes=15) <= bar.timestamp.replace(tzinfo=None) < trade_time]
+            future = [bar for bar in bars if trade_time < bar.timestamp.replace(tzinfo=None) <= trade_time + timedelta(minutes=30)]
+            momentum = (prior[-1].close / prior[0].close - 1) if len(prior) >= 2 and prior[0].close else ZERO
+            future_return = (future[-1].close / trade.price - 1) if future else None
+            label = "NEUTRAL"
+            if trade.side == "BUY" and position >= Decimal("0.7") and momentum >= Decimal("0.01"):
+                label = "CHASE_SUCCESS" if future_return is not None and future_return > 0 else "CHASE_FAILED"
+            elif trade.side == "SELL" and position <= Decimal("0.3") and momentum <= Decimal("-0.01"):
+                label = "STOP_EFFECTIVE" if future_return is not None and future_return < 0 else "PANIC_SELL"
+            elif (trade.side == "BUY" and position <= Decimal("0.3")) or (trade.side == "SELL" and position >= Decimal("0.7")):
+                label = "GOOD_TIMING"
+            results.append(self._timing_row(trade, label, position, momentum, future_return))
+        return results
+
+    def _metrics(self, pairs: list[dict], turnover: Decimal, fee_rate: Decimal,
+                 plan_coverage: Decimal) -> dict:
+        normal = sum(1 for pair in pairs if pair["type"] == "NORMAL_T")
+        reverse = len(pairs) - normal
+        successes = sum(1 for pair in pairs if pair["result"] == "SUCCESS")
+        net = sum((Decimal(pair["netProfit"]) for pair in pairs), ZERO)
+        return {"turnover": self._money(turnover), "feeRate": str(fee_rate.quantize(Decimal("0.000001"))),
+                "planCoverage": str(plan_coverage.quantize(Decimal("0.0001"))), "normalTCount": normal,
+                "reverseTCount": reverse, "tPairCount": len(pairs), "tSuccessCount": successes,
+                "tSuccessRate": str((Decimal(successes) / len(pairs) if pairs else ZERO).quantize(Decimal("0.0001"))),
+                "tNetProfit": self._money(net)}
+
+    def _score(self, facts: DailyReviewFacts, pairs: list[dict], timing: list[dict],
+               plan_coverage: Decimal) -> dict:
+        if not facts.tradeCount:
+            return {"total": None, "grade": "NO_TRADE", "profitability": 0, "tExecution": 0,
+                    "timing": 0, "discipline": 0, "explanation": "当日无成交，不评分。"}
+        net = sum((Decimal(pair["netProfit"]) for pair in pairs), ZERO)
+        success_rate = Decimal(sum(pair["result"] == "SUCCESS" for pair in pairs)) / len(pairs) if pairs else Decimal("0.5")
+        available = [item for item in timing if item["label"] != "UNAVAILABLE"]
+        good = sum(item["label"] in {"GOOD_TIMING", "CHASE_SUCCESS", "STOP_EFFECTIVE", "NEUTRAL"} for item in available)
+        profitability = 30 if net > 0 else (10 if net < 0 else 20)
+        execution = int((success_rate * 30).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+        timing_score = 15 if not available else round(good / len(available) * 25)
+        discipline = round(min(plan_coverage, Decimal("1")) * 15)
+        total = profitability + execution + timing_score + discipline
+        grade = "A" if total >= 85 else "B" if total >= 70 else "C" if total >= 60 else "D"
+        return {"total": total, "grade": grade, "profitability": profitability, "tExecution": execution,
+                "timing": timing_score, "discipline": discipline,
+                "explanation": "总分由 T 盈亏30分、T执行30分、买卖点25分、计划纪律15分构成；行情缺失时择时按中性15分。"}
+
+    def _findings(self, facts: DailyReviewFacts, metrics: dict, timing: list[dict]) -> tuple[List[dict], List[str]]:
+        findings: List[dict] = []
+        actions: List[str] = []
+        if facts.tradeCount == 0:
+            findings.append({"level": "INFO", "category": "执行", "message": "当日无成交。", "factRefs": ["tradeCount"]})
+        elif Decimal(metrics["planCoverage"]) < 1:
+            findings.append({"level": "WARNING", "category": "纪律", "message": "存在计划外成交，需要补充交易依据。", "factRefs": ["plannedTradeCount", "trades"]})
+            actions.append("为计划外成交补充入场依据、止损条件和复盘结论。")
+        if metrics["tPairCount"]:
+            level = "GOOD" if Decimal(metrics["tNetProfit"]) > 0 else "WARNING"
+            findings.append({"level": level, "category": "T操作", "message": f"日内配对 {metrics['tPairCount']} 组，扣费后净盈亏 {metrics['tNetProfit']} 元。", "factRefs": ["trades", "totalFee"]})
+        chase_failed = sum(item["label"] == "CHASE_FAILED" for item in timing)
+        panic = sum(item["label"] == "PANIC_SELL" for item in timing)
+        if chase_failed:
+            findings.append({"level": "WARNING", "category": "追涨", "message": f"发现 {chase_failed} 次追涨后回落。", "factRefs": ["trades", "marketBars"]})
+            actions.append("追涨前明确突破确认条件和失败退出位置。")
+        if panic:
+            findings.append({"level": "WARNING", "category": "杀跌", "message": f"发现 {panic} 次低位卖出后价格修复。", "factRefs": ["trades", "marketBars"]})
+            actions.append("区分计划止损与盘中恐慌卖出，预先设置触发条件。")
+        if not actions:
+            actions.append("继续完整记录成交时间、手续费和计划依据。")
+        return findings, actions
+
+    @staticmethod
+    def _timing_row(trade: ReviewTrade, label: str, position: Optional[Decimal],
+                    momentum: Optional[Decimal], future_return: Optional[Decimal]) -> dict:
+        return {"symbol": trade.symbol, "name": trade.name, "side": trade.side,
+                "tradedAt": trade.tradedAt.isoformat(), "price": str(trade.price), "label": label,
+                "rangePosition": None if position is None else str(position.quantize(Decimal("0.0001"))),
+                "pre15mReturn": None if momentum is None else str(momentum.quantize(Decimal("0.0001"))),
+                "post30mReturn": None if future_return is None else str(future_return.quantize(Decimal("0.0001")))}
+
+    @staticmethod
+    def _money(value: Decimal) -> str:
+        return str(value.quantize(MONEY, rounding=ROUND_HALF_UP))

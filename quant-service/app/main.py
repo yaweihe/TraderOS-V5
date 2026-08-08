@@ -5,7 +5,7 @@ from .providers import FixtureProvider, ProviderUnavailable
 from .service import MarketDataService
 from .analysis import AnalysisEngine, AnalysisRequest, SAMPLE_STRATEGY, StrategySpec, validate_strategy
 from .ocr import ScreenshotOcrService
-from .review import DailyReviewEngine, DailyReviewFacts
+from .review import DailyReviewEngine, DailyReviewFacts, ReviewBar
 
 app = FastAPI(title="TraderOS Data Platform", version="5.0.0")
 service = MarketDataService([
@@ -84,5 +84,11 @@ async def recognize_trade_screenshots(files: list[UploadFile] = File(...)) -> di
 
 @app.post("/internal/v1/review-tasks")
 async def create_review(request: DailyReviewFacts) -> dict:
-    """仅根据脱敏结构化事实生成可追溯的每日复盘。"""
+    """补充可用的分钟行情后，根据脱敏结构化事实生成可追溯复盘。"""
+    for symbol in {trade.symbol for trade in request.trades}:
+        try:
+            envelope = await service.klines(symbol, Period.MIN_5, 120)
+            request.marketBars[symbol] = [ReviewBar.model_validate(row.model_dump()) for row in envelope.data]
+        except ProviderUnavailable:
+            request.marketBars[symbol] = []
     return review_engine.generate(request)
