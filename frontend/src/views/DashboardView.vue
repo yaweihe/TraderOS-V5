@@ -32,6 +32,8 @@ const analysis = ref<any>()
 const analysisHistory = ref<any[]>([])
 const plans = ref<any[]>([])
 const records = ref<any[]>([])
+const duplicateTradeGroups = ref<any[]>([])
+const duplicateTradesLoading = ref(false)
 const stats = ref({ tradeCount: 0, buyAmount: 0, sellAmount: 0, totalFee: 0 })
 const planForm = reactive({ tradeType: 'SWING', thesis: '', targetPrice: '', stopPrice: '', plannedPositionPct: 10 })
 const recordForm = reactive({ side: 'BUY', price: '', quantity: '', fee: 0, note: '' })
@@ -559,6 +561,32 @@ async function loadTrades() {
   importHistory.value = importResponse.data.data
 }
 
+/** 检查字段完全一致的历史成交；检测本身不会修改任何记录。 */
+async function loadDuplicateTrades() {
+  duplicateTradesLoading.value = true
+  try {
+    duplicateTradeGroups.value = (await api.get('/trade-records/integrity/duplicates')).data.data
+    if (!duplicateTradeGroups.value.length) ElMessage.success('未发现可安全合并的重复成交')
+  } finally {
+    duplicateTradesLoading.value = false
+  }
+}
+
+/** 仅在用户二次确认后合并整组完全重复成交，服务端负责保留审计快照。 */
+async function mergeDuplicateTrades(group: any) {
+  await ElMessageBox.confirm(
+    `将保留成交 #${group.canonicalId}，合并其余 ${group.duplicateIds.length} 条完全重复记录。OCR 与附件关联会迁移，是否继续？`,
+    '确认合并重复成交', { type: 'warning', confirmButtonText: '确认合并', cancelButtonText: '取消' },
+  )
+  await api.post('/trade-records/integrity/merge', {
+    canonicalId: group.canonicalId,
+    duplicateIds: group.duplicateIds,
+  })
+  await loadTrades()
+  duplicateTradeGroups.value = (await api.get('/trade-records/integrity/duplicates')).data.data
+  ElMessage.success(`已安全合并 ${group.duplicateIds.length} 条重复成交`)
+}
+
 async function loadImportHistory() {
   importHistory.value = (await api.get('/trade-records/imports')).data.data
 }
@@ -924,7 +952,16 @@ onMounted(async () => {
           <article class="form-card"><h3>手工成交记录 · {{ stockLabel(recordStockId) }}</h3><el-select v-model="recordStockId" filterable remote reserve-keyword :remote-method="searchRecordStocks" placeholder="按代码或名称搜索全部股票"><el-option v-for="stock in recordStockOptions" :key="stock.id" :label="`${stock.name}（${stock.symbol}）`" :value="stock.id"/></el-select><el-radio-group v-model="recordForm.side"><el-radio-button value="BUY">买入</el-radio-button><el-radio-button value="SELL">卖出</el-radio-button></el-radio-group><el-input v-model="recordForm.price" placeholder="成交价格"/><el-input v-model="recordForm.quantity" placeholder="成交数量"/><el-input-number v-model="recordForm.fee" :min="0"/><el-input v-model="recordForm.note" placeholder="备注（可选）"/><el-button type="primary" :loading="recordCreating" @click="createRecord">保存成交</el-button></article>
         </section>
         <section class="history-card"><h3>交易计划</h3><p v-if="!plans.length" class="empty">暂无计划</p><div v-for="group in groupedBySymbol(plans, ['createdAt'])" :key="group.symbol" class="symbol-group"><h4>{{ group.name }} <small>{{ group.symbol }} · {{ group.items.length }} 个计划</small></h4><div v-for="item in group.items" :key="item.id" class="history-row"><span>{{ item.tradeType }}<small>{{ item.thesis }}</small></span><b>止损 {{ item.stopPrice }}</b><time>仓位 {{ item.plannedPositionPct }}%</time></div></div></section>
-        <section class="history-card"><h3>成交记录</h3><p v-if="!records.length" class="empty">暂无成交</p><div v-for="group in groupedBySymbol(records, ['tradedAt'])" :key="group.symbol" class="symbol-group"><h4>{{ group.name }} <small>{{ group.symbol }} · {{ group.items.length }} 笔成交</small></h4><div class="record-table-head"><span>操作</span><span>价格</span><span>数量</span><span>交易时间</span></div><div v-for="item in group.items" :key="item.id" class="record-table-row"><span>{{ item.side === 'BUY' ? '买入' : '卖出' }}</span><b>{{ item.price }}</b><span>{{ item.quantity }} 股</span><time>{{ item.tradedAt }}</time></div></div></section>
+        <section class="history-card"><div class="section-heading"><h3>成交记录</h3><el-button :loading="duplicateTradesLoading" @click="loadDuplicateTrades">检查重复成交</el-button></div><p v-if="!records.length" class="empty">暂无成交</p><div v-for="group in groupedBySymbol(records, ['tradedAt'])" :key="group.symbol" class="symbol-group"><h4>{{ group.name }} <small>{{ group.symbol }} · {{ group.items.length }} 笔成交</small></h4><div class="record-table-head"><span>操作</span><span>价格</span><span>数量</span><span>交易时间</span></div><div v-for="item in group.items" :key="item.id" class="record-table-row"><span>{{ item.side === 'BUY' ? '买入' : '卖出' }}</span><b>{{ item.price }}</b><span>{{ item.quantity }} 股</span><time>{{ item.tradedAt }}</time></div></div></section>
+        <section v-if="duplicateTradeGroups.length" class="history-card integrity-card">
+          <h3>待处理重复成交 <small>仅列出字段完全一致的记录</small></h3>
+          <div v-for="group in duplicateTradeGroups" :key="group.canonicalId" class="integrity-row">
+            <span>{{ group.name }}<small>{{ group.symbol }} · {{ group.side === 'BUY' ? '买入' : '卖出' }} · {{ group.tradedAt }}</small></span>
+            <b>{{ group.price }} × {{ group.quantity }} · 费用 {{ group.fee }}</b>
+            <span>共 {{ group.recordCount }} 条</span>
+            <el-button type="warning" plain @click="mergeDuplicateTrades(group)">确认合并</el-button>
+          </div>
+        </section>
       </template>
 
       <template v-else-if="activePanel === 'review'">
