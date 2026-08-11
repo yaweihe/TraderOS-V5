@@ -24,7 +24,7 @@ docs/           架构与接口设计
 
 3. 打开 `http://localhost:5173`。
 
-脚本会执行 `docker compose up --build --detach --wait`，等待 MySQL、Redis、MinIO、量化服务、后端和前端全部健康，再验证前端、量化服务、登录、刷新令牌轮换、退出撤销、前端 API 代理及受保护的证券查询。重复验证可单独运行：
+脚本会执行 `docker compose up --build --detach --wait`，等待 MySQL、Redis、MinIO、量化服务、后端和前端全部健康，再验证前端、后端数据库健康状态、量化服务、登录、刷新令牌轮换、退出撤销、前端 API 代理及受保护的证券查询。重复验证可单独运行：
 
 ```bash
 ./scripts/smoke_test.sh

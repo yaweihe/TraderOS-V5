@@ -7,6 +7,14 @@ spring:
     password: ${DB_PASSWORD:YOUR_PASSWORD_HERE}
   flyway:
     locations: classpath:db/migration
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health
+  endpoint:
+    health:
+      show-details: never
 traderos:
   quant-base-url: ${QUANT_BASE_URL:http://localhost:8000}
   internal-service-token: ${INTERNAL_SERVICE_TOKEN:}

@@ -2,6 +2,7 @@
 set -eu
 
 base_url=${TRADEROS_BASE_URL:-http://127.0.0.1:5173}
+backend_url=${TRADEROS_BACKEND_URL:-http://127.0.0.1:8080}
 quant_url=${TRADEROS_QUANT_URL:-http://127.0.0.1:8000}
 username=${TRADEROS_SMOKE_USERNAME:-admin}
 password=${TRADEROS_SMOKE_PASSWORD:-password}
@@ -23,6 +24,7 @@ request() {
 }
 
 request "frontend health" "$base_url/healthz" "$work_dir/frontend.txt"
+request "backend health" "$backend_url/actuator/health" "$work_dir/backend.json"
 request "quant service health" "$quant_url/health" "$work_dir/quant.json"
 request "backend login through frontend proxy" "$base_url/api/v1/auth/login" "$work_dir/login.json" \
   -H 'Content-Type: application/json' \
