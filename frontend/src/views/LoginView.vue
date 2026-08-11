@@ -14,9 +14,10 @@ async function login() {
   try {
     const response = await api.post('/auth/login', form)
     localStorage.setItem('accessToken', response.data.data.accessToken)
+    localStorage.setItem('roles', JSON.stringify(response.data.data.roles || []))
     await router.push('/')
-  } catch {
-    error.value = '用户名或密码错误'
+  } catch (reason: any) {
+    error.value = reason.response?.status === 429 ? '登录尝试过于频繁，请稍后再试' : '用户名或密码错误'
   } finally {
     loading.value = false
   }
@@ -40,4 +41,3 @@ async function login() {
     </section>
   </main>
 </template>
-

@@ -4,9 +4,10 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.traderos.auth.UserPrincipal;
 import com.traderos.common.ApiResponse;
+import com.traderos.common.RequestTraceFilter;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.*;
-import org.springframework.beans.factory.annotation.Value;
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.core.io.ByteArrayResource;
 import org.springframework.http.*;
 import org.springframework.jdbc.core.simple.JdbcClient;
@@ -32,15 +33,14 @@ import java.util.*;
 @RestController
 @RequestMapping("/api/v1/trade-records/imports")
 public class TradeImportController {
-    private static final int OCR_PARSER_VERSION = 6;
-    private static final Set<String> ALLOWED_TYPES = Set.of("image/png", "image/jpeg");
+    private static final int OCR_PARSER_VERSION = 7;
     private final RestClient quant;
     private final JdbcClient jdbc;
     private final ObjectMapper mapper;
 
-    public TradeImportController(RestClient.Builder builder, JdbcClient jdbc, ObjectMapper mapper,
-                                 @Value("${traderos.quant-base-url}") String baseUrl) {
-        this.quant = builder.baseUrl(baseUrl).build();
+    public TradeImportController(@Qualifier("quantRestClient") RestClient quant,
+                                 JdbcClient jdbc, ObjectMapper mapper) {
+        this.quant = quant;
         this.jdbc = jdbc;
         this.mapper = mapper;
     }
@@ -58,10 +58,10 @@ public class TradeImportController {
                 .isPresent() && !existingRecordIds.isEmpty())
             return ApiResponse.ok(existing.get().asDuplicate(existingRecordIds));
         JsonNode recognized = recognize(files);
+        if (recognized instanceof com.fasterxml.jackson.databind.node.ObjectNode object)
+            object.put("taskId", RequestTraceFilter.currentTaskId());
         JsonNode fields = recognized.path("fields");
-        List<JsonNode> trades = recognized.path("trades").isArray()
-                ? mapper.convertValue(recognized.path("trades"), new com.fasterxml.jackson.core.type.TypeReference<>() {})
-                : List.of(fields);
+        List<JsonNode> trades = recognizedTrades(recognized);
         List<Optional<Long>> stockIds = trades.stream().map(this::resolveStock).toList();
         for (int index = 0; index < trades.size(); index++) {
             int tradeIndex = index;
@@ -92,6 +92,66 @@ public class TradeImportController {
         return ApiResponse.ok(new ImportResult(importId, status, recognized.path("confidence").decimalValue(),
                 fields, recognized.path("trades"), recognized.path("fieldConfidence"), recognized.path("warnings"),
                 recordIds.isEmpty() ? null : recordIds.get(0), recordIds));
+    }
+
+    /** 查询本人单次 OCR 导入的完整草稿和关联成交，不返回文件摘要。 */
+    @GetMapping("/{importId}")
+    public ApiResponse<ImportDetail> detail(@AuthenticationPrincipal UserPrincipal user,
+                                           @PathVariable long importId) {
+        ImportDetail detail = jdbc.sql("""
+                        select id,status,confidence,fields_json,trades_json,warnings_json,parser_version,task_id,
+                               created_at,confirmed_at
+                        from trade_imports where id=:id and user_id=:userId
+                        """).param("id", importId).param("userId", user.id())
+                .query((rs, rowNum) -> new ImportDetail(
+                        rs.getLong("id"), rs.getString("status"), rs.getBigDecimal("confidence"),
+                        parseJson(rs.getString("fields_json")), detailTrades(importId, user.id(),
+                                rs.getString("status"), rs.getString("trades_json")),
+                        parseJson(rs.getString("warnings_json")), rs.getInt("parser_version"),
+                        rs.getString("task_id"),
+                        rs.getTimestamp("created_at").toLocalDateTime(),
+                        rs.getTimestamp("confirmed_at") == null ? null : rs.getTimestamp("confirmed_at").toLocalDateTime(),
+                        recordIds(importId)))
+                .optional().orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "import not found"));
+        return ApiResponse.ok(detail);
+    }
+
+    /** 最近导入批次按时间倒序返回摘要，供交易日志恢复和追溯识别结果。 */
+    @GetMapping
+    public ApiResponse<List<ImportSummary>> history(@AuthenticationPrincipal UserPrincipal user) {
+        List<StoredImportSummary> rows = jdbc.sql("""
+                        select id,status,confidence,trades_json,warnings_json,task_id,created_at,confirmed_at
+                        from trade_imports where user_id=:userId order by created_at desc,id desc limit 20
+                        """).param("userId", user.id()).query(StoredImportSummary.class).list();
+        return ApiResponse.ok(rows.stream().map(row -> {
+            List<Long> linkedRecords = recordIds(row.id());
+            int tradeCount = linkedRecords.isEmpty() ? parseJson(row.tradesJson()).size() : linkedRecords.size();
+            return new ImportSummary(row.id(), row.status(), row.confidence(), tradeCount,
+                    parseJson(row.warningsJson()).size(), row.taskId(), row.createdAt(), row.confirmedAt());
+        }).toList());
+    }
+
+    /** 已入账旧导入从关联成交重建完整列表；待确认草稿保留原始 OCR 字段供用户修订。 */
+    private JsonNode detailTrades(long importId, long userId, String status, String storedTrades) {
+        if (!"AUTO_SAVED".equals(status) && !"CONFIRMED".equals(status)) return parseJson(storedTrades);
+        var rows = jdbc.sql("""
+                        select s.symbol,s.name,r.side,r.price,r.quantity,r.fee,r.traded_at
+                        from trade_import_records ir
+                        join trade_records r on r.id=ir.trade_record_id
+                        join stocks s on s.id=r.stock_id
+                        where ir.import_id=:importId and r.user_id=:userId order by ir.ordinal_index
+                        """).param("importId", importId).param("userId", userId)
+                .query(ImportedTrade.class).list();
+        if (rows.isEmpty()) return parseJson(storedTrades);
+        var result = mapper.createArrayNode();
+        for (ImportedTrade row : rows) {
+            var item = result.addObject();
+            item.put("symbol", row.symbol()).put("name", row.name()).put("side", row.side());
+            item.put("price", row.price()).put("quantity", row.quantity()).put("fee", row.fee());
+            item.put("amount", row.price().multiply(row.quantity()).abs());
+            item.put("tradedAt", row.tradedAt().toString());
+        }
+        return result;
     }
 
     /** 用户逐笔修订多标的草稿后整批入账；确认的合法证券身份可补入本地主数据。 */
@@ -154,39 +214,43 @@ public class TradeImportController {
 
     private long insertImport(long userId, String status, JsonNode recognized, List<MultipartFile> files, String batchHash) {
         var keyHolder = new GeneratedKeyHolder();
-        jdbc.sql("insert into trade_imports(user_id,status,confidence,fields_json,warnings_json,file_hashes_json,batch_hash,parser_version) " +
-                        "values (:userId,:status,:confidence,:fields,:warnings,:hashes,:batchHash,:parserVersion)")
+        jdbc.sql("insert into trade_imports(user_id,status,confidence,fields_json,trades_json,warnings_json,file_hashes_json,batch_hash,parser_version,task_id) " +
+                        "values (:userId,:status,:confidence,:fields,:trades,:warnings,:hashes,:batchHash,:parserVersion,:taskId)")
                 .param("userId", userId).param("status", status)
                 .param("confidence", recognized.path("confidence").decimalValue())
                 .param("fields", recognized.path("fields").toString())
+                .param("trades", mapper.valueToTree(recognizedTrades(recognized)).toString())
                 .param("warnings", recognized.path("warnings").toString())
                 .param("hashes", mapper.valueToTree(files.stream().map(this::hash).toList()).toString())
                 .param("batchHash", batchHash)
                 .param("parserVersion", OCR_PARSER_VERSION)
+                .param("taskId", RequestTraceFilter.currentTaskId())
                 .update(keyHolder, "id");
         return Objects.requireNonNull(keyHolder.getKey()).longValue();
     }
 
     /** 相同截图重复提交时返回原导入结果，避免重复 OCR 和重复记账。 */
     private Optional<ExistingImport> findExistingImport(long userId, String batchHash) {
-        return jdbc.sql("select id,status,confidence,fields_json,warnings_json,trade_record_id,parser_version from trade_imports " +
+        return jdbc.sql("select id,status,confidence,fields_json,trades_json,warnings_json,trade_record_id,parser_version from trade_imports " +
                         "where user_id=:userId and batch_hash=:batchHash")
                 .param("userId", userId).param("batchHash", batchHash)
                 .query((rs, rowNum) -> new ExistingImport(
                         rs.getLong("id"), rs.getString("status"), rs.getInt("parser_version"), rs.getBigDecimal("confidence"),
-                        parseJson(rs.getString("fields_json")), mapper.createObjectNode(),
+                        parseJson(rs.getString("fields_json")), parseJson(rs.getString("trades_json")), mapper.createObjectNode(),
                         parseJson(rs.getString("warnings_json")), (Long) rs.getObject("trade_record_id")))
                 .optional();
     }
 
     /** 旧解析版本重新上传时更新原导入记录，避免保留错误方向或重复生成成交。 */
     private void updateImport(long importId, String status, JsonNode recognized) {
-        jdbc.sql("update trade_imports set status=:status,confidence=:confidence,fields_json=:fields," +
-                        "warnings_json=:warnings,parser_version=:parserVersion where id=:id")
+        jdbc.sql("update trade_imports set status=:status,confidence=:confidence,fields_json=:fields,trades_json=:trades," +
+                        "warnings_json=:warnings,parser_version=:parserVersion,task_id=:taskId where id=:id")
                 .param("status", status).param("confidence", recognized.path("confidence").decimalValue())
                 .param("fields", recognized.path("fields").toString())
+                .param("trades", mapper.valueToTree(recognizedTrades(recognized)).toString())
                 .param("warnings", recognized.path("warnings").toString())
-                .param("parserVersion", OCR_PARSER_VERSION).param("id", importId).update();
+                .param("parserVersion", OCR_PARSER_VERSION).param("taskId", RequestTraceFilter.currentTaskId())
+                .param("id", importId).update();
     }
 
     /** 数据库中的结构化 JSON 由本服务写入；若历史数据损坏则返回空对象而不暴露原文。 */
@@ -252,6 +316,15 @@ public class TradeImportController {
         return resolveStock(fields.path("symbol").asText(null), fields.path("name").asText(null));
     }
 
+    /** 返回 OCR 原始树中的成交节点，确保主数据标准化同步反映到接口响应和导入存档。 */
+    static List<JsonNode> recognizedTrades(JsonNode recognized) {
+        JsonNode rows = recognized.path("trades");
+        if (!rows.isArray()) return List.of(recognized.path("fields"));
+        List<JsonNode> trades = new ArrayList<>();
+        rows.forEach(trades::add);
+        return trades;
+    }
+
     private Optional<Long> resolveStock(String symbol, String name) {
         if (symbol != null) {
             Optional<Long> matched = jdbc.sql("select id from stocks where symbol=:symbol and status='ACTIVE'")
@@ -292,10 +365,7 @@ public class TradeImportController {
         if (files == null || files.isEmpty() || files.size() > 4)
             throw new ResponseStatusException(HttpStatus.UNPROCESSABLE_ENTITY, "upload 1 to 4 files");
         for (MultipartFile file : files) {
-            if (!ALLOWED_TYPES.contains(file.getContentType()))
-                throw new ResponseStatusException(HttpStatus.UNSUPPORTED_MEDIA_TYPE, "unsupported image type");
-            if (file.isEmpty() || file.getSize() > 10L * 1024 * 1024)
-                throw new ResponseStatusException(HttpStatus.UNPROCESSABLE_ENTITY, "invalid image size");
+            ImageUploadValidator.validate(file);
         }
     }
 
@@ -322,17 +392,25 @@ public class TradeImportController {
     public record ImportResult(long importId, String status, BigDecimal confidence, JsonNode fields, JsonNode trades,
                                JsonNode fieldConfidence, JsonNode warnings, Long tradeRecordId,
                                List<Long> tradeRecordIds) {}
+    public record ImportDetail(long importId, String status, BigDecimal confidence, JsonNode fields, JsonNode trades,
+                               JsonNode warnings, int parserVersion, String taskId, LocalDateTime createdAt,
+                               LocalDateTime confirmedAt, List<Long> tradeRecordIds) {}
+    public record ImportSummary(long importId, String status, BigDecimal confidence, int tradeCount,
+                                int warningCount, String taskId, LocalDateTime createdAt, LocalDateTime confirmedAt) {}
+    private record StoredImportSummary(long id, String status, BigDecimal confidence, String tradesJson,
+                                       String warningsJson, String taskId, LocalDateTime createdAt, LocalDateTime confirmedAt) {}
     private record ExistingImport(long id, String status, int parserVersion, BigDecimal confidence, JsonNode fields,
-                                  JsonNode fieldConfidence, JsonNode warnings, Long tradeRecordId) {
+                                  JsonNode trades, JsonNode fieldConfidence, JsonNode warnings, Long tradeRecordId) {
         boolean completed() { return "AUTO_SAVED".equals(status) || "CONFIRMED".equals(status); }
 
         ImportResult asDuplicate(List<Long> recordIds) {
-            return new ImportResult(id, "DUPLICATE", confidence, fields,
-                    com.fasterxml.jackson.databind.node.JsonNodeFactory.instance.arrayNode(), fieldConfidence, warnings,
+            return new ImportResult(id, "DUPLICATE", confidence, fields, trades, fieldConfidence, warnings,
                     tradeRecordId, recordIds);
         }
     }
     private record StockIdentity(String symbol, String name) {}
+    private record ImportedTrade(String symbol, String name, String side, BigDecimal price, BigDecimal quantity,
+                                 BigDecimal fee, LocalDateTime tradedAt) {}
     public record ConfirmBatchRequest(@NotEmpty @Size(max=20) List<@Valid ConfirmRequest> trades) {}
     public record ConfirmRequest(String symbol, String name, @Pattern(regexp="BUY|SELL") String side,
                                  @NotNull @Positive BigDecimal price, @NotNull @Positive BigDecimal quantity,

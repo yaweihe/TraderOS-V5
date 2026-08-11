@@ -5,7 +5,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.traderos.auth.UserPrincipal;
 import com.traderos.common.ApiResponse;
-import org.springframework.beans.factory.annotation.Value;
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
@@ -32,11 +32,11 @@ public class StrategyController {
     private final ObjectMapper mapper;
     private final RestClient quant;
 
-    public StrategyController(JdbcClient jdbc, ObjectMapper mapper, RestClient.Builder builder,
-                              @Value("${traderos.quant-base-url}") String quantBaseUrl) {
+    public StrategyController(JdbcClient jdbc, ObjectMapper mapper,
+                              @Qualifier("quantRestClient") RestClient quant) {
         this.jdbc = jdbc;
         this.mapper = mapper;
-        this.quant = builder.clone().baseUrl(quantBaseUrl).build();
+        this.quant = quant;
     }
 
     /** 查询当前用户策略，不返回其他用户的草稿。 */

@@ -6,7 +6,9 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.traderos.auth.UserPrincipal;
 import com.traderos.common.ApiResponse;
+import com.traderos.common.RequestTraceFilter;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.jdbc.support.GeneratedKeyHolder;
@@ -39,10 +41,10 @@ public class DailyReviewController {
     private final JdbcClient jdbc;
     private final ObjectMapper mapper;
 
-    public DailyReviewController(RestClient.Builder builder, JdbcClient jdbc, ObjectMapper mapper,
-                                 @Value("${traderos.quant-base-url}") String baseUrl,
+    public DailyReviewController(@Qualifier("quantRestClient") RestClient quant,
+                                 RestClient.Builder builder, JdbcClient jdbc, ObjectMapper mapper,
                                  @Value("${traderos.tdx-base-url}") String tdxBaseUrl) {
-        this.quant = builder.clone().baseUrl(baseUrl).build();
+        this.quant = quant;
         this.tdx = builder.clone().baseUrl(tdxBaseUrl).build();
         this.jdbc = jdbc;
         this.mapper = mapper;
@@ -62,6 +64,7 @@ public class DailyReviewController {
         } catch (RuntimeException exception) {
             throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "review engine unavailable", exception);
         }
+        if (result instanceof ObjectNode object) object.put("taskId", RequestTraceFilter.currentTaskId());
         long id = range.type() == ReviewType.DAILY
                 ? saveDaily(user.id(), range.start(), facts, Objects.requireNonNull(result))
                 : savePeriod(user.id(), range, facts, Objects.requireNonNull(result));

@@ -39,6 +39,18 @@ class AnalysisEngineTest(unittest.IsolatedAsyncioTestCase):
         result = await engine.analyze(AnalysisRequest(symbol="000002", strategy=SAMPLE_STRATEGY))
         self.assertTrue(all(item["fallbackUsed"] for item in result["dataEvidence"]))
 
+    async def test_saved_snapshot_replays_without_calling_market_provider(self):
+        first = await AnalysisEngine(MarketDataService([FixtureProvider("primary")])).analyze(
+            AnalysisRequest(symbol="000001", strategy=SAMPLE_STRATEGY))
+
+        replay = await AnalysisEngine(MarketDataService([])).analyze(AnalysisRequest(
+            symbol="000001", strategy=SAMPLE_STRATEGY, snapshot=first["_inputSnapshot"]))
+
+        self.assertEqual(
+            {key: value for key, value in first.items() if key != "_inputSnapshot"},
+            {key: value for key, value in replay.items() if key != "_inputSnapshot"},
+        )
+
     def test_cycle_is_rejected(self):
         strategy = StrategySpec.model_validate({
             "key": "cycle", "version": 1,

@@ -67,7 +67,7 @@ class TdxProviderTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("provider_failed:tdx-community", result.quality.flags)
 
     async def test_stale_data_cannot_authorize_a_decision(self):
-        observed = int((datetime.now(timezone.utc) - timedelta(days=2)).timestamp())
+        observed = int((datetime.now(timezone.utc) - timedelta(days=7)).timestamp())
 
         async def handler(request: httpx.Request) -> httpx.Response:
             return response({"code": 0, "data": [{

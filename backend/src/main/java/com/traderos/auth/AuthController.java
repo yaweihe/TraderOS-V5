@@ -3,43 +3,73 @@ package com.traderos.auth;
 import com.traderos.common.ApiResponse;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.NotBlank;
-import org.springframework.http.HttpStatus;
-import org.springframework.jdbc.core.simple.JdbcClient;
-import org.springframework.security.crypto.password.PasswordEncoder;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.ResponseCookie;
 import org.springframework.web.bind.annotation.*;
-import org.springframework.web.server.ResponseStatusException;
 
 import java.util.Map;
 
 @RestController
 @RequestMapping("/api/v1/auth")
 public class AuthController {
-    private final JdbcClient jdbc;
-    private final PasswordEncoder encoder;
-    private final JwtService jwtService;
+    private final LoginAttemptService loginAttemptService;
+    private final AuthTokenService tokenService;
+    private final boolean secureCookie;
 
-    public AuthController(JdbcClient jdbc, PasswordEncoder encoder, JwtService jwtService) {
-        this.jdbc = jdbc;
-        this.encoder = encoder;
-        this.jwtService = jwtService;
+    public AuthController(LoginAttemptService loginAttemptService, AuthTokenService tokenService,
+                          @org.springframework.beans.factory.annotation.Value("${traderos.jwt.secure-cookie:false}") boolean secureCookie) {
+        this.loginAttemptService = loginAttemptService;
+        this.tokenService = tokenService;
+        this.secureCookie = secureCookie;
     }
 
     @PostMapping("/login")
-    public ApiResponse<Map<String, Object>> login(@Valid @RequestBody LoginRequest request) {
-        var user = jdbc.sql("select id, username, password_hash, status from users where username = :username")
-                .param("username", request.username()).query(UserRow.class).optional()
-                .orElseThrow(() -> new ResponseStatusException(HttpStatus.UNAUTHORIZED, "invalid credentials"));
-        if (!"ACTIVE".equals(user.status()) || !encoder.matches(request.password(), user.passwordHash())) {
-            throw new ResponseStatusException(HttpStatus.UNAUTHORIZED, "invalid credentials");
-        }
+    public ApiResponse<Map<String, Object>> login(@Valid @RequestBody LoginRequest request,
+                                                   jakarta.servlet.http.HttpServletResponse response) {
+        var user = loginAttemptService.authenticate(request.username(), request.password());
+        var tokens = tokenService.issue(user.id(), user.username());
+        setRefreshCookie(response, tokens.refreshToken(), tokenService.refreshExpirySeconds());
         return ApiResponse.ok(Map.of(
-                "accessToken", jwtService.issue(user.id(), user.username()),
+                "accessToken", tokens.accessToken(),
                 "tokenType", "Bearer",
-                "expiresIn", 3600
+                "expiresIn", tokens.expiresIn(),
+                "roles", tokens.roles()
         ));
     }
 
-    record LoginRequest(@NotBlank String username, @NotBlank String password) {}
-    record UserRow(long id, String username, String passwordHash, String status) {}
-}
+    @PostMapping("/refresh")
+    public ApiResponse<Map<String, Object>> refresh(
+            @CookieValue(name = "traderos_refresh", required = false) String refreshToken,
+            jakarta.servlet.http.HttpServletResponse response) {
+        var tokens = tokenService.rotate(refreshToken);
+        setRefreshCookie(response, tokens.refreshToken(), tokenService.refreshExpirySeconds());
+        return ApiResponse.ok(Map.of(
+                "accessToken", tokens.accessToken(),
+                "tokenType", "Bearer",
+                "expiresIn", tokens.expiresIn(),
+                "roles", tokens.roles()
+        ));
+    }
 
+    @PostMapping("/logout")
+    public ApiResponse<Map<String, Object>> logout(
+            @CookieValue(name = "traderos_refresh", required = false) String refreshToken,
+            jakarta.servlet.http.HttpServletResponse response) {
+        tokenService.revoke(refreshToken);
+        setRefreshCookie(response, "", 0);
+        return ApiResponse.ok(Map.of("loggedOut", true));
+    }
+
+    private void setRefreshCookie(jakarta.servlet.http.HttpServletResponse response, String value, long maxAge) {
+        ResponseCookie cookie = ResponseCookie.from("traderos_refresh", value)
+                .httpOnly(true)
+                .secure(secureCookie)
+                .sameSite("Strict")
+                .path("/api/v1/auth")
+                .maxAge(maxAge)
+                .build();
+        response.addHeader(HttpHeaders.SET_COOKIE, cookie.toString());
+    }
+
+    record LoginRequest(@NotBlank String username, @NotBlank String password) {}
+}

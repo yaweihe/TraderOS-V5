@@ -56,6 +56,15 @@ class StrategySpec(BaseModel):
 class AnalysisRequest(BaseModel):
     symbol: str
     strategy: StrategySpec
+    snapshot: "AnalysisSnapshot | None" = None
+
+
+class AnalysisSnapshot(BaseModel):
+    """重放所需的标准化行情与质量证据，不包含供应商原始响应。"""
+    datasets: Dict[Period, List[KLine]]
+    qualityScores: Dict[Period, float]
+    qualityAllowed: Dict[Period, bool]
+    evidence: List[Dict[str, Any]]
 
 
 @dataclass(frozen=True)
@@ -338,18 +347,36 @@ class AnalysisEngine:
             raise ValueError("; ".join(errors))
 
         periods = {item.timeframe for item in request.strategy.indicators}
-        datasets = {}
-        quality_scores = []
-        quality_allowed = []
-        evidence = []
-        for period in periods:
-            required = max((int(max(item.params.values(), default=0)) for item in request.strategy.indicators
-                            if item.timeframe == period), default=0)
-            envelope = await self.market_data.klines(request.symbol, period, max(120, required + 5))
-            datasets[period] = envelope.data
-            quality_scores.append(envelope.quality.overall)
-            quality_allowed.append(envelope.quality.decisionAllowed)
-            evidence.append({"timeframe": period.value, **envelope.evidence.model_dump(mode="json")})
+        if request.snapshot is not None:
+            missing = periods - set(request.snapshot.datasets)
+            if missing:
+                raise ValueError(f"snapshot missing periods: {','.join(sorted(item.value for item in missing))}")
+            datasets = {period: request.snapshot.datasets[period] for period in periods}
+            quality_scores = [request.snapshot.qualityScores[period] for period in periods]
+            quality_allowed = [request.snapshot.qualityAllowed[period] for period in periods]
+            evidence = request.snapshot.evidence
+        else:
+            datasets = {}
+            quality_by_period = {}
+            allowed_by_period = {}
+            evidence = []
+            for period in periods:
+                required = max((int(max(item.params.values(), default=0)) for item in request.strategy.indicators
+                                if item.timeframe == period), default=0)
+                envelope = await self.market_data.klines(request.symbol, period, max(120, required + 5))
+                datasets[period] = envelope.data
+                quality_by_period[period] = envelope.quality.overall
+                allowed_by_period[period] = envelope.quality.decisionAllowed
+                evidence.append({"timeframe": period.value, **envelope.evidence.model_dump(mode="json")})
+            quality_scores = [quality_by_period[period] for period in periods]
+            quality_allowed = [allowed_by_period[period] for period in periods]
+
+        snapshot = AnalysisSnapshot(
+            datasets=datasets,
+            qualityScores={period: quality_scores[index] for index, period in enumerate(periods)},
+            qualityAllowed={period: quality_allowed[index] for index, period in enumerate(periods)},
+            evidence=evidence,
+        ).model_dump(mode="json")
 
         overall_quality = min(quality_scores)
         if not all(quality_allowed) or overall_quality < request.strategy.minimumDataQuality:
@@ -359,6 +386,7 @@ class AnalysisEngine:
                 "dataQuality": overall_quality,
                 "decisionAllowed": False,
                 "explanation": [{"type": "quality_gate", "passed": False}],
+                "_inputSnapshot": snapshot,
             }
 
         values: Dict[str, float] = {}
@@ -413,6 +441,7 @@ class AnalysisEngine:
             "explanation": trace,
             "riskAdjustments": rules["riskAdjustments"],
             "ruleExecutionTrace": rules["ruleExecutionTrace"],
+            "_inputSnapshot": snapshot,
         }
 
     @staticmethod

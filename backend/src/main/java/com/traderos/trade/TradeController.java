@@ -5,6 +5,7 @@ import com.traderos.common.ApiResponse;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.*;
 import org.springframework.http.HttpStatus;
+import org.springframework.dao.DuplicateKeyException;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.jdbc.support.GeneratedKeyHolder;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
@@ -12,7 +13,10 @@ import org.springframework.web.bind.annotation.*;
 import org.springframework.web.server.ResponseStatusException;
 
 import java.math.BigDecimal;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.time.LocalDateTime;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 
@@ -26,14 +30,24 @@ public class TradeController {
 
     @PostMapping("/trade-plans")
     public ApiResponse<Map<String, Long>> createPlan(@AuthenticationPrincipal UserPrincipal user,
+                                                     @RequestHeader(value = "Idempotency-Key", required = false) String idempotencyKey,
                                                      @Valid @RequestBody PlanRequest request) {
+        String key = validateIdempotencyKey(idempotencyKey);
+        String requestHash = key == null ? null : requestHash(request);
+        Long existingId = existingId("trade_plans", user.id(), key, requestHash);
+        if (existingId != null) return ApiResponse.ok(Map.of("id", existingId));
         validateStock(request.stockId());
         var keyHolder = new GeneratedKeyHolder();
-        jdbc.sql("insert into trade_plans(user_id,stock_id,analysis_result_id,trade_type,thesis,target_price,stop_price,planned_position_pct,status) " +
-                        "values (:userId,:stockId,:analysisId,:type,:thesis,:target,:stop,:position,'ACTIVE')")
+        try {
+            jdbc.sql("insert into trade_plans(user_id,stock_id,analysis_result_id,trade_type,thesis,target_price,stop_price,planned_position_pct,status,idempotency_key,request_hash) " +
+                            "values (:userId,:stockId,:analysisId,:type,:thesis,:target,:stop,:position,'ACTIVE',:key,:requestHash)")
                 .param("userId", user.id()).param("stockId", request.stockId()).param("analysisId", request.analysisResultId())
                 .param("type", request.tradeType()).param("thesis", request.thesis()).param("target", request.targetPrice())
-                .param("stop", request.stopPrice()).param("position", request.plannedPositionPct()).update(keyHolder, "id");
+                .param("stop", request.stopPrice()).param("position", request.plannedPositionPct())
+                .param("key", key).param("requestHash", requestHash).update(keyHolder, "id");
+        } catch (DuplicateKeyException exception) {
+            return ApiResponse.ok(Map.of("id", requireExistingId("trade_plans", user.id(), key, requestHash)));
+        }
         return ApiResponse.ok(Map.of("id", keyHolder.getKey().longValue()));
     }
 
@@ -47,7 +61,12 @@ public class TradeController {
     @PostMapping("/trade-records")
     /** 创建成交记录；关联计划存在时必须验证计划归属于当前用户。 */
     public ApiResponse<Map<String, Long>> createRecord(@AuthenticationPrincipal UserPrincipal user,
+                                                       @RequestHeader(value = "Idempotency-Key", required = false) String idempotencyKey,
                                                        @Valid @RequestBody RecordRequest request) {
+        String key = validateIdempotencyKey(idempotencyKey);
+        String requestHash = key == null ? null : requestHash(request);
+        Long existingId = existingId("trade_records", user.id(), key, requestHash);
+        if (existingId != null) return ApiResponse.ok(Map.of("id", existingId));
         validateStock(request.stockId());
         if (request.tradePlanId() != null) {
             boolean ownsPlan = jdbc.sql("select count(*) from trade_plans where id=:id and user_id=:userId")
@@ -55,12 +74,17 @@ public class TradeController {
             if (!ownsPlan) throw new ResponseStatusException(HttpStatus.NOT_FOUND, "trade plan not found");
         }
         var keyHolder = new GeneratedKeyHolder();
-        jdbc.sql("insert into trade_records(user_id,stock_id,trade_plan_id,side,price,quantity,fee,traded_at,note) " +
-                        "values (:userId,:stockId,:planId,:side,:price,:quantity,:fee,:tradedAt,:note)")
+        try {
+            jdbc.sql("insert into trade_records(user_id,stock_id,trade_plan_id,side,price,quantity,fee,traded_at,note,idempotency_key,request_hash) " +
+                            "values (:userId,:stockId,:planId,:side,:price,:quantity,:fee,:tradedAt,:note,:key,:requestHash)")
                 .param("userId", user.id()).param("stockId", request.stockId()).param("planId", request.tradePlanId())
                 .param("side", request.side()).param("price", request.price()).param("quantity", request.quantity())
                 .param("fee", request.fee()).param("tradedAt", request.tradedAt()).param("note", request.note())
+                .param("key", key).param("requestHash", requestHash)
                 .update(keyHolder, "id");
+        } catch (DuplicateKeyException exception) {
+            return ApiResponse.ok(Map.of("id", requireExistingId("trade_records", user.id(), key, requestHash)));
+        }
         return ApiResponse.ok(Map.of("id", keyHolder.getKey().longValue()));
     }
 
@@ -84,6 +108,41 @@ public class TradeController {
             throw new ResponseStatusException(HttpStatus.NOT_FOUND, "stock not found");
     }
 
+    /** 幂等键仅接受可安全记录和传输的短标识；业务内容本身只保存摘要。 */
+    private String validateIdempotencyKey(String value) {
+        if (value == null || value.isBlank()) return null;
+        String key = value.trim();
+        if (!key.matches("[A-Za-z0-9._:-]{8,64}"))
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "invalid Idempotency-Key");
+        return key;
+    }
+
+    private Long existingId(String table, long userId, String key, String requestHash) {
+        if (key == null) return null;
+        return jdbc.sql("select id,request_hash from " + table + " where user_id=:userId and idempotency_key=:key")
+                .param("userId", userId).param("key", key).query(IdempotentWrite.class).optional()
+                .map(row -> {
+                    if (!requestHash.equals(row.requestHash()))
+                        throw new ResponseStatusException(HttpStatus.CONFLICT, "Idempotency-Key reused with different payload");
+                    return row.id();
+                }).orElse(null);
+    }
+
+    private long requireExistingId(String table, long userId, String key, String requestHash) {
+        Long id = existingId(table, userId, key, requestHash);
+        if (id == null) throw new ResponseStatusException(HttpStatus.CONFLICT, "idempotent write conflict");
+        return id;
+    }
+
+    private String requestHash(Object request) {
+        try {
+            return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256")
+                    .digest(request.toString().getBytes(StandardCharsets.UTF_8)));
+        } catch (Exception exception) {
+            throw new IllegalStateException("SHA-256 unavailable", exception);
+        }
+    }
+
     public record PlanRequest(@Positive long stockId, Long analysisResultId, @NotBlank String tradeType,
                               @NotBlank @Size(max=1000) String thesis, BigDecimal targetPrice,
                               @NotNull @Positive BigDecimal stopPrice,
@@ -97,4 +156,5 @@ public class TradeController {
     public record TradeRecord(long id,long stockId,String symbol,String name,Long tradePlanId,String side,BigDecimal price,
                               BigDecimal quantity,BigDecimal fee,LocalDateTime tradedAt,String note) {}
     public record TradeStats(long tradeCount,BigDecimal buyAmount,BigDecimal sellAmount,BigDecimal totalFee) {}
+    private record IdempotentWrite(long id, String requestHash) {}
 }

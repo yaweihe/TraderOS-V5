@@ -2,7 +2,7 @@ package com.traderos.market;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.traderos.common.ApiResponse;
-import org.springframework.beans.factory.annotation.Value;
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.http.HttpStatus;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.client.RestClient;
@@ -14,8 +14,8 @@ import org.springframework.web.server.ResponseStatusException;
 public class MarketDataController {
     private final RestClient client;
 
-    public MarketDataController(RestClient.Builder builder, @Value("${traderos.quant-base-url}") String baseUrl) {
-        this.client = builder.baseUrl(baseUrl).build();
+    public MarketDataController(@Qualifier("quantRestClient") RestClient client) {
+        this.client = client;
     }
 
     @GetMapping("/{symbol}/quote")

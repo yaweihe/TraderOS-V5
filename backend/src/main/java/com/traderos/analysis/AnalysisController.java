@@ -2,9 +2,11 @@ package com.traderos.analysis;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.traderos.auth.UserPrincipal;
 import com.traderos.common.ApiResponse;
-import org.springframework.beans.factory.annotation.Value;
+import com.traderos.common.RequestTraceFilter;
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
@@ -14,6 +16,7 @@ import org.springframework.web.server.ResponseStatusException;
 
 import java.math.BigDecimal;
 import java.util.List;
+import java.util.Objects;
 
 @RestController
 @RequestMapping("/api/v1/analyses")
@@ -23,9 +26,9 @@ public class AnalysisController {
     private final JdbcClient jdbc;
     private final ObjectMapper mapper;
 
-    public AnalysisController(RestClient.Builder builder, JdbcClient jdbc, ObjectMapper mapper,
-                              @Value("${traderos.quant-base-url}") String baseUrl) {
-        this.quant = builder.baseUrl(baseUrl).build();
+    public AnalysisController(@Qualifier("quantRestClient") RestClient quant,
+                              JdbcClient jdbc, ObjectMapper mapper) {
+        this.quant = quant;
         this.jdbc = jdbc;
         this.mapper = mapper;
     }
@@ -41,20 +44,54 @@ public class AnalysisController {
             JsonNode strategy = strategyId == null
                     ? quant.get().uri("/internal/v1/strategies/sample").retrieve().body(JsonNode.class)
                     : publishedStrategy(user.id(), strategyId);
-            JsonNode request = mapper.createObjectNode().put("symbol", symbol).set("strategy", strategy);
+            ObjectNode request = mapper.createObjectNode().put("symbol", symbol).set("strategy", strategy);
             JsonNode result = quant.post().uri("/internal/v1/analyses").body(request).retrieve().body(JsonNode.class);
-            jdbc.sql("insert into analysis_results(user_id, stock_id, strategy_key, strategy_version, decimal_score, rating, data_quality, status, result_json) " +
-                            "values (:userId,:stockId,:strategyKey,:strategyVersion,:score,:rating,:quality,:status,:result)")
-                    .param("userId", user.id()).param("stockId", stockId)
-                    .param("strategyKey", strategy.path("key").asText()).param("strategyVersion", strategy.path("version").asInt())
-                    .param("score", result.has("score") ? result.path("score").decimalValue() : null)
-                    .param("rating", result.path("rating").asText(null)).param("quality", result.path("dataQuality").decimalValue())
-                    .param("status", result.path("status").asText()).param("result", result.toString()).update();
-            return ApiResponse.ok(result);
+            return ApiResponse.ok(saveResult(user.id(), stockId, strategy, request, result, null));
         } catch (ResponseStatusException exception) {
             throw exception;
         } catch (RuntimeException exc) {
             throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "analysis unavailable", exc);
+        }
+    }
+
+    @GetMapping("/{id}")
+    /** 返回用户自己的完整分析结果；历史记录即使没有输入快照也仍可查看。 */
+    public ApiResponse<JsonNode> detail(@AuthenticationPrincipal UserPrincipal user, @PathVariable long id) {
+        StoredAnalysis stored = stored(user.id(), id);
+        ObjectNode result = parseObject(stored.resultJson());
+        result.put("analysisId", id).put("replayAvailable", stored.inputJson() != null);
+        if (stored.replayedFromId() != null) result.put("replayedFromId", stored.replayedFromId());
+        return ApiResponse.ok(result);
+    }
+
+    @GetMapping("/{id}/explanation")
+    public ApiResponse<JsonNode> explanation(@AuthenticationPrincipal UserPrincipal user, @PathVariable long id) {
+        ObjectNode result = parseObject(stored(user.id(), id).resultJson());
+        ObjectNode explanation = mapper.createObjectNode();
+        explanation.set("dimensions", result.path("dimensions"));
+        explanation.set("dataEvidence", result.path("dataEvidence"));
+        explanation.set("explanation", result.path("explanation"));
+        explanation.set("riskAdjustments", result.path("riskAdjustments"));
+        explanation.set("ruleExecutionTrace", result.path("ruleExecutionTrace"));
+        return ApiResponse.ok(explanation);
+    }
+
+    @PostMapping("/{id}/replay")
+    /** 仅使用原始策略与标准化行情快照重放，绝不读取当前行情冒充历史输入。 */
+    public ApiResponse<JsonNode> replay(@AuthenticationPrincipal UserPrincipal user, @PathVariable long id) {
+        StoredAnalysis stored = stored(user.id(), id);
+        if (stored.inputJson() == null) {
+            throw new ResponseStatusException(HttpStatus.UNPROCESSABLE_ENTITY,
+                    "legacy analysis has no replay snapshot");
+        }
+        ObjectNode request = parseObject(stored.inputJson());
+        try {
+            JsonNode result = quant.post().uri("/internal/v1/analyses").body(request)
+                    .retrieve().body(JsonNode.class);
+            return ApiResponse.ok(saveResult(user.id(), stored.stockId(), request.path("strategy"),
+                    request, result, id));
+        } catch (RuntimeException exception) {
+            throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "analysis replay unavailable", exception);
         }
     }
 
@@ -81,6 +118,50 @@ public class AnalysisController {
         return ApiResponse.ok(rows);
     }
 
+    private JsonNode saveResult(long userId, long stockId, JsonNode strategy, ObjectNode request,
+                                JsonNode rawResult, Long replayedFromId) {
+        if (!(rawResult instanceof ObjectNode result)) {
+            throw new IllegalStateException("invalid analysis result");
+        }
+        result.put("taskId", RequestTraceFilter.currentTaskId());
+        JsonNode snapshot = result.remove("_inputSnapshot");
+        if (snapshot == null || snapshot.isMissingNode()) {
+            throw new IllegalStateException("analysis snapshot missing");
+        }
+        ObjectNode input = request.deepCopy();
+        input.set("snapshot", snapshot);
+        var keyHolder = new org.springframework.jdbc.support.GeneratedKeyHolder();
+        jdbc.sql("insert into analysis_results(user_id,stock_id,strategy_key,strategy_version,decimal_score," +
+                        "rating,data_quality,status,result_json,input_json,replayed_from_id) values " +
+                        "(:userId,:stockId,:strategyKey,:strategyVersion,:score,:rating,:quality,:status,:result,:input,:replayedFromId)")
+                .param("userId", userId).param("stockId", stockId)
+                .param("strategyKey", strategy.path("key").asText())
+                .param("strategyVersion", strategy.path("version").asInt())
+                .param("score", result.has("score") ? result.path("score").decimalValue() : null)
+                .param("rating", result.path("rating").asText(null))
+                .param("quality", result.path("dataQuality").decimalValue())
+                .param("status", result.path("status").asText())
+                .param("result", result.toString()).param("input", input.toString())
+                .param("replayedFromId", replayedFromId).update(keyHolder, "id");
+        long analysisId = Objects.requireNonNull(keyHolder.getKey()).longValue();
+        result.put("analysisId", analysisId).put("replayAvailable", true);
+        if (replayedFromId != null) result.put("replayedFromId", replayedFromId);
+        return result;
+    }
+
+    private StoredAnalysis stored(long userId, long id) {
+        return jdbc.sql("select stock_id,result_json,input_json,replayed_from_id from analysis_results " +
+                        "where id=:id and user_id=:userId")
+                .param("id", id).param("userId", userId).query(StoredAnalysis.class).optional()
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "analysis not found"));
+    }
+
+    private ObjectNode parseObject(String json) {
+        try { return (ObjectNode) mapper.readTree(json); }
+        catch (Exception exception) { throw new IllegalStateException("invalid analysis json", exception); }
+    }
+
     public record AnalysisSummary(long id, String symbol, String name, BigDecimal decimalScore,
                                   String rating, BigDecimal dataQuality, String status, java.time.LocalDateTime createdAt) {}
+    record StoredAnalysis(long stockId, String resultJson, String inputJson, Long replayedFromId) {}
 }

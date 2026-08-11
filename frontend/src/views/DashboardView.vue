@@ -5,6 +5,8 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import { api } from '../api'
 
 type Stock = { id: number; market: string; symbol: string; name: string }
+type ManagedUser = { id: number; username: string; status: string; roles: string[]; createdAt: string; currentUser: boolean }
+type CurrentUser = { id: number; username: string; status: string; roles: string[] }
 type QuoteEnvelope = {
   data: { symbol: string; price: string; changePercent: string; volume: number }
   evidence: { source: string; fallbackUsed: boolean; observedAt: string }
@@ -18,9 +20,14 @@ const selected = ref<Stock>()
 const planStockId = ref<number>()
 const recordStockId = ref<number>()
 const quote = ref<QuoteEnvelope>()
+const dataQuality = ref<any>()
+const dataQualityLoading = ref(false)
 const loading = ref(false)
 const chartEl = ref<HTMLDivElement>()
-const activePanel = ref<'market' | 'analysis' | 'trades' | 'review' | 'strategy'>('market')
+const chartPeriod = ref<'5m' | '15m' | '2h' | '1d'>('1d')
+const chartLoading = ref(false)
+const chartRows = ref<any[]>([])
+const activePanel = ref<'market' | 'analysis' | 'trades' | 'review' | 'profile' | 'strategy' | 'users'>('market')
 const analysis = ref<any>()
 const analysisHistory = ref<any[]>([])
 const plans = ref<any[]>([])
@@ -28,8 +35,12 @@ const records = ref<any[]>([])
 const stats = ref({ tradeCount: 0, buyAmount: 0, sellAmount: 0, totalFee: 0 })
 const planForm = reactive({ tradeType: 'SWING', thesis: '', targetPrice: '', stopPrice: '', plannedPositionPct: 10 })
 const recordForm = reactive({ side: 'BUY', price: '', quantity: '', fee: 0, note: '' })
+const planCreating = ref(false)
+const recordCreating = ref(false)
 const screenshotFiles = ref<any[]>([])
 const importResult = ref<any>()
+const importHistory = ref<any[]>([])
+const importDetails = ref<Record<number, any>>({})
 const importing = ref(false)
 const holdingFiles = ref<any[]>([])
 const holdingCapturedAt = ref(`${new Date(Date.now() - new Date().getTimezoneOffset() * 60000).toISOString().slice(0, 10)}T15:30:00`)
@@ -41,6 +52,8 @@ const reviewPeriod = ref<'daily' | 'weekly' | 'monthly'>('daily')
 const dailyReview = ref<any>()
 const reviewHistory = ref<any[]>([])
 const reviewLoading = ref(false)
+const tradingProfile = ref<any>()
+const profileLoading = ref(false)
 const tradePairsExpanded = ref(false)
 const crossDayPairsExpanded = ref(false)
 const timingExpanded = ref(false)
@@ -49,6 +62,11 @@ const watchlistOptions = ref<Stock[]>([])
 const watchlistSearchId = ref<number>()
 const stockSyncing = ref(false)
 const stockSyncStatus = ref<any>()
+const isAdmin = ref(currentUserIsAdmin())
+const currentUser = ref<CurrentUser>()
+const managedUsers = ref<ManagedUser[]>([])
+const userCreating = ref(false)
+const createUserForm = reactive({ username: '', password: '', admin: false })
 const strategies = ref<any[]>([])
 const selectedStrategy = ref<any>()
 const strategyName = ref('稳健波段策略')
@@ -67,6 +85,16 @@ const strategySimulation = ref<any>()
 const strategyDiff = ref<any[]>([])
 const strategyFromVersion = ref<number>()
 const strategyToVersion = ref<number>()
+
+/** 安全读取本地角色快照，避免损坏的浏览器缓存阻断页面加载。 */
+function currentUserIsAdmin() {
+  try {
+    const roles = JSON.parse(localStorage.getItem('roles') || '[]')
+    return Array.isArray(roles) && roles.includes('ADMIN')
+  } catch {
+    return false
+  }
+}
 
 const strategyTermLabels: Record<string, string> = {
   environment: '环境趋势', structure: '结构状态', trigger: '短线触发', momentum: '动量',
@@ -107,6 +135,14 @@ function trendText(value: string) {
   return ({ UP: '上行', DOWN: '下行', SIDEWAYS: '震荡' } as Record<string, string>)[value] || value
 }
 
+/** 将行情源返回的涨跌幅统一格式化为带方向的两位百分比。 */
+function formatChangePercent(value: unknown) {
+  const numeric = Number(value)
+  if (!Number.isFinite(numeric)) return '—'
+  const normalized = Math.abs(numeric) < 0.005 ? 0 : numeric
+  return `${normalized > 0 ? '+' : ''}${normalized.toFixed(2)}%`
+}
+
 function actionText(action: any) {
   const labels: Record<string, string> = {
     block_conclusion: '阻断分析结论', set_permission: '设置许可',
@@ -124,9 +160,92 @@ function simulationConclusion(result: any) {
   return '综合评分已完成，但没有规则明确授予“允许制定计划”，系统按安全默认值维持观察。'
 }
 
-function logout() {
-  localStorage.removeItem('accessToken')
-  location.assign('/login')
+async function logout() {
+  try {
+    await api.post('/auth/logout')
+  } finally {
+    localStorage.removeItem('accessToken')
+    localStorage.removeItem('roles')
+    location.assign('/login')
+  }
+}
+
+/** 从服务端读取当前令牌实际身份，并同步页面权限显示。 */
+async function loadCurrentUser() {
+  currentUser.value = (await api.get('/users/me')).data.data
+  isAdmin.value = currentUser.value?.roles.includes('ADMIN') || false
+}
+
+/** 加载管理员可见的用户清单。 */
+async function loadUsers() {
+  activePanel.value = 'users'
+  managedUsers.value = (await api.get('/admin/users')).data.data
+}
+
+/** 加载当前用户近 90 日成交画像，不混入其他账号数据。 */
+async function loadTradingProfile() {
+  activePanel.value = 'profile'
+  profileLoading.value = true
+  try {
+    tradingProfile.value = (await api.get('/trading-profile')).data.data
+  } catch (error: any) {
+    ElMessage.error(error.response?.data?.message || '交易画像加载失败')
+  } finally {
+    profileLoading.value = false
+  }
+}
+
+function disciplineText(value: string) {
+  return ({ GOOD: '计划执行良好', NEEDS_ATTENTION: '计划纪律需关注', WEAK: '计划纪律偏弱' } as Record<string, string>)[value] || value
+}
+
+function activityText(value: string) {
+  return ({ HIGH: '高频', MODERATE: '适中', LOW: '低频' } as Record<string, string>)[value] || value
+}
+
+async function createUser() {
+  if (!createUserForm.username || createUserForm.password.length < 8) {
+    ElMessage.warning('请输入用户名和至少 8 位初始密码')
+    return
+  }
+  userCreating.value = true
+  try {
+    await api.post('/admin/users', createUserForm)
+    Object.assign(createUserForm, { username: '', password: '', admin: false })
+    await loadUsers()
+    ElMessage.success('用户已创建')
+  } catch (error: any) {
+    ElMessage.error(error.response?.data?.message || '创建用户失败')
+  } finally {
+    userCreating.value = false
+  }
+}
+
+async function updateUserStatus(user: ManagedUser) {
+  const status = user.status === 'ACTIVE' ? 'DISABLED' : 'ACTIVE'
+  await ElMessageBox.confirm(`确认${status === 'ACTIVE' ? '启用' : '停用'}用户 ${user.username}？`, '账号状态')
+  await api.patch(`/admin/users/${user.id}/status`, { status })
+  await loadUsers()
+  ElMessage.success('账号状态已更新')
+}
+
+async function updateUserAdmin(user: ManagedUser, value: string | number | boolean) {
+  const admin = Boolean(value)
+  try {
+    await api.put(`/admin/users/${user.id}/roles`, { roles: admin ? ['USER', 'ADMIN'] : ['USER'] })
+    await loadUsers()
+    ElMessage.success('用户角色已更新，将在下次令牌刷新后生效')
+  } catch (error: any) {
+    ElMessage.error(error.response?.data?.message || '更新角色失败')
+  }
+}
+
+async function resetUserPassword(user: ManagedUser) {
+  const result = await ElMessageBox.prompt(`为 ${user.username} 设置新密码`, '重置密码', {
+    inputType: 'password', inputPattern: /^.{8,72}$/, inputErrorMessage: '密码长度需要为 8 至 72 位',
+  })
+  await api.put(`/admin/users/${user.id}/password`, { password: result.value })
+  ElMessage.success('密码已重置，该用户的刷新令牌已撤销')
 }
 
 async function loadStrategies() {
@@ -136,6 +255,7 @@ async function loadStrategies() {
 
 async function openAnalysis() {
   activePanel.value = 'analysis'
+  if (selected.value) await loadAnalysisHistory(selected.value.symbol)
   strategies.value = (await api.get('/strategies')).data.data
   if (analysisStrategyId.value == null) {
     analysisStrategyId.value = strategies.value.find(item => item.latestVersion > 0)?.id
@@ -277,29 +397,102 @@ async function removeFromWatchlist(stock: Stock) {
 
 async function loadStock(stock: Stock) {
   selected.value = stock
+  void loadAnalysisHistory(stock.symbol)
+  dataQuality.value = undefined
+  void loadDataQuality(stock.symbol)
   // 左侧自选只提供默认值；用户仍可在计划或成交表单中改选任意主数据标的。
   planStockId.value = stock.id
   recordStockId.value = stock.id
   loading.value = true
+  void loadKlines(stock.symbol, chartPeriod.value)
   try {
-    const [quoteResponse, lineResponse] = await Promise.all([
-      api.get(`/market-data/${stock.symbol}/quote`),
-      api.get(`/market-data/${stock.symbol}/klines`, { params: { period: '1d', limit: 60 } }),
-    ])
+    const quoteResponse = await api.get(`/market-data/${stock.symbol}/quote`)
     quote.value = quoteResponse.data.data
-    await nextTick()
-    const rows = lineResponse.data.data.data
-    echarts.init(chartEl.value!).setOption({
-      animation: false,
-      grid: { left: 48, right: 16, top: 24, bottom: 36 },
-      tooltip: { trigger: 'axis' },
-      xAxis: { type: 'category', data: rows.map((row: any) => row.timestamp.slice(5, 10)), axisLine: { lineStyle: { color: '#35445c' } } },
-      yAxis: { scale: true, splitLine: { lineStyle: { color: '#18243a' } } },
-      series: [{ type: 'line', showSymbol: false, data: rows.map((row: any) => row.close), lineStyle: { color: '#2f8cff', width: 2 }, areaStyle: { color: 'rgba(47,140,255,.08)' } }],
-    })
   } finally {
     loading.value = false
   }
+}
+
+/** 切换周期时仅刷新 K 线，避免重复拉取报价和质量报告。 */
+async function changeChartPeriod(value: string | number | boolean | undefined) {
+  if (typeof value !== 'string' || !['5m', '15m', '2h', '1d'].includes(value)) return
+  const period = value as '5m' | '15m' | '2h' | '1d'
+  chartPeriod.value = period
+  if (selected.value) await loadKlines(selected.value.symbol, period)
+}
+
+async function openMarket() {
+  activePanel.value = 'market'
+  await nextTick()
+  renderChart(chartRows.value)
+}
+
+async function loadKlines(symbol: string, period: '5m' | '15m' | '2h' | '1d') {
+  chartLoading.value = true
+  try {
+    const limit = period === '1d' ? 60 : 120
+    const rows = (await api.get(`/market-data/${symbol}/klines`, { params: { period, limit } })).data.data.data
+    if (selected.value?.symbol !== symbol || chartPeriod.value !== period) return
+    chartRows.value = rows
+    await nextTick()
+    renderChart(rows)
+  } catch {
+    if (selected.value?.symbol === symbol && chartPeriod.value === period) {
+      chartRows.value = []
+      await nextTick()
+      renderChart([])
+      ElMessage.warning(`${capabilityLabel(`klines:${period}`)}行情暂不可用`)
+    }
+  } finally {
+    if (selected.value?.symbol === symbol && chartPeriod.value === period) chartLoading.value = false
+  }
+}
+
+/** 复用同一 ECharts 实例并绘制标准 OHLC 蜡烛图。 */
+function renderChart(rows: any[]) {
+  if (!chartEl.value) return
+  const chart = echarts.getInstanceByDom(chartEl.value) || echarts.init(chartEl.value)
+  chart.clear()
+  if (!rows.length) {
+    chart.setOption({ title: { text: '当前周期暂无可用行情', left: 'center', top: 'middle', textStyle: { color: '#71839c', fontSize: 14 } } })
+    return
+  }
+  chart.setOption({
+    animation: false,
+    grid: { left: 58, right: 18, top: 24, bottom: 48 },
+    tooltip: { trigger: 'axis', axisPointer: { type: 'cross' } },
+    xAxis: {
+      type: 'category',
+      data: rows.map((row: any) => chartPeriod.value === '1d'
+        ? String(row.timestamp).slice(0, 10) : String(row.timestamp).replace('T', ' ').slice(5, 16)),
+      axisLine: { lineStyle: { color: '#35445c' } },
+    },
+    yAxis: { scale: true, splitLine: { lineStyle: { color: '#18243a' } } },
+    dataZoom: [{ type: 'inside', start: 0, end: 100 }, { type: 'slider', height: 16, bottom: 8 }],
+    series: [{
+      type: 'candlestick',
+      data: rows.map((row: any) => [row.open, row.close, row.low, row.high]),
+      itemStyle: { color: '#ef5350', color0: '#26a69a', borderColor: '#ef5350', borderColor0: '#26a69a' },
+    }],
+  })
+}
+
+/** 独立加载多周期质量报告，不阻塞报价和日线图表首屏。 */
+async function loadDataQuality(symbol: string) {
+  dataQualityLoading.value = true
+  try {
+    const report = (await api.get(`/data-quality/${symbol}`)).data.data
+    if (selected.value?.symbol === symbol) dataQuality.value = report
+  } catch {
+    if (selected.value?.symbol === symbol) dataQuality.value = { capabilities: [], unavailable: true }
+  } finally {
+    if (selected.value?.symbol === symbol) dataQualityLoading.value = false
+  }
+}
+
+function capabilityLabel(value: string) {
+  return ({ quote: '实时报价', 'klines:5m': '5 分钟', 'klines:15m': '15 分钟',
+    'klines:2h': '2 小时', 'klines:1d': '日线' } as Record<string, string>)[value] || value
 }
 
 async function searchPlanStocks(keyword: string) {
@@ -325,37 +518,88 @@ async function runAnalysis() {
     const response = await api.post(`/analyses/${selected.value.symbol}`, undefined,
       { params: analysisStrategyId.value == null ? {} : { strategyId: analysisStrategyId.value } })
     analysis.value = response.data.data
-    analysisHistory.value = (await api.get('/analyses')).data.data
+    await loadAnalysisHistory(selected.value.symbol)
     ElMessage.success('分析完成，结果已保存')
   } finally { loading.value = false }
 }
 
+async function loadAnalysisDetail(id: number) {
+  analysis.value = (await api.get(`/analyses/${id}`)).data.data
+}
+
+/** 最近分析始终按当前标的和当前用户过滤。 */
+async function loadAnalysisHistory(symbol: string) {
+  const rows = (await api.get(`/stocks/${symbol}/analyses`)).data.data
+  if (selected.value?.symbol === symbol) analysisHistory.value = rows
+}
+
+async function replayAnalysis() {
+  if (!analysis.value?.analysisId) return
+  loading.value = true
+  try {
+    analysis.value = (await api.post(`/analyses/${analysis.value.analysisId}/replay`)).data.data
+    if (selected.value) await loadAnalysisHistory(selected.value.symbol)
+    ElMessage.success('已使用原策略与原行情快照完成确定性重放')
+  } catch (error: any) {
+    if (error.response?.status === 422) ElMessage.warning('这条旧记录没有输入快照，无法确定性重放')
+    else ElMessage.error('分析重放失败')
+  } finally {
+    loading.value = false
+  }
+}
+
 async function loadTrades() {
-  // 并行刷新计划、成交和聚合统计，三类数据均由服务端按用户隔离。
-  const [planResponse, recordResponse, statsResponse] = await Promise.all([
-    api.get('/trade-plans'), api.get('/trade-records'), api.get('/trade-records/stats'),
+  // 并行刷新计划、成交、聚合统计与 OCR 历史，数据均由服务端按用户隔离。
+  const [planResponse, recordResponse, statsResponse, importResponse] = await Promise.all([
+    api.get('/trade-plans'), api.get('/trade-records'), api.get('/trade-records/stats'), api.get('/trade-records/imports'),
   ])
   plans.value = planResponse.data.data
   records.value = recordResponse.data.data
   stats.value = statsResponse.data.data
+  importHistory.value = importResponse.data.data
+}
+
+async function loadImportHistory() {
+  importHistory.value = (await api.get('/trade-records/imports')).data.data
+}
+
+/** 恢复某批 OCR 的完整多笔结果，待确认批次可继续编辑并提交。 */
+async function openImportDetail(importId: number) {
+  if (importDetails.value[importId]) return
+  const detail = (await api.get(`/trade-records/imports/${importId}`)).data.data
+  importDetails.value = { ...importDetails.value, [importId]: detail }
+}
+
+function toggleImportDetail(event: Event, importId: number) {
+  if (event.currentTarget instanceof HTMLDetailsElement && event.currentTarget.open) {
+    void openImportDetail(importId)
+  }
 }
 
 async function createPlan() {
+  if (planCreating.value) return
   if (!planStockId.value || !planForm.thesis || !planForm.stopPrice) return ElMessage.warning('请选择标的并填写交易逻辑和止损价格')
-  await api.post('/trade-plans', { stockId: planStockId.value, analysisResultId: null, ...planForm })
-  planForm.thesis = ''; planForm.targetPrice = ''; planForm.stopPrice = ''
-  await loadTrades(); ElMessage.success('交易计划已创建')
+  planCreating.value = true
+  try {
+    await api.post('/trade-plans', { stockId: planStockId.value, analysisResultId: null, ...planForm }, { headers: { 'Idempotency-Key': crypto.randomUUID() } })
+    planForm.thesis = ''; planForm.targetPrice = ''; planForm.stopPrice = ''
+    await loadTrades(); ElMessage.success('交易计划已创建')
+  } finally { planCreating.value = false }
 }
 
 async function createRecord() {
+  if (recordCreating.value) return
   // 手工录入与 OCR 导入共享同一成交模型，便于统一统计和每日复盘。
   if (!recordStockId.value || !recordForm.price || !recordForm.quantity) return ElMessage.warning('请选择标的并填写成交价格和数量')
-  await api.post('/trade-records', {
-    stockId: recordStockId.value, tradePlanId: null, ...recordForm,
-    tradedAt: new Date().toISOString().slice(0, 19),
-  })
-  recordForm.price = ''; recordForm.quantity = ''; recordForm.note = ''
-  await loadTrades(); ElMessage.success('成交记录已保存')
+  recordCreating.value = true
+  try {
+    await api.post('/trade-records', {
+      stockId: recordStockId.value, tradePlanId: null, ...recordForm,
+      tradedAt: new Date().toISOString().slice(0, 19),
+    }, { headers: { 'Idempotency-Key': crypto.randomUUID() } })
+    recordForm.price = ''; recordForm.quantity = ''; recordForm.note = ''
+    await loadTrades(); ElMessage.success('成交记录已保存')
+  } finally { recordCreating.value = false }
 }
 
 async function importScreenshots() {
@@ -379,6 +623,7 @@ async function importScreenshots() {
       await loadTrades()
       ElMessage.info('这组截图已经导入过，不会重复记账')
     } else {
+      await loadImportHistory()
       ElMessage.warning('部分字段需要确认后保存')
     }
   } catch (error: any) {
@@ -525,10 +770,10 @@ function reviewScoreTitle() {
 }
 
 onMounted(async () => {
+  await loadCurrentUser()
   await loadWatchlist()
   await Promise.all([searchPlanStocks(''), searchRecordStocks('')])
   if (stocks.value.length) await loadStock(stocks.value[0])
-  analysisHistory.value = (await api.get('/analyses')).data.data
   await Promise.all([loadTrades(), loadHoldingSnapshots(), api.get('/reviews/daily/history').then(response => { reviewHistory.value = response.data.data })])
 })
 </script>
@@ -537,16 +782,19 @@ onMounted(async () => {
   <div class="terminal-shell">
     <header class="topbar">
       <div><strong>TraderOS</strong><span> V5.0</span></div>
-      <div class="market-clock">中国市场 · 模拟数据</div>
+      <div class="market-clock">中国市场 · 多源行情</div>
+      <div class="current-user"><b>{{ currentUser?.username || '—' }}</b><span>{{ currentUser?.roles.includes('ADMIN') ? '管理员' : '普通用户' }}</span></div>
       <button class="logout" @click="logout">退出</button>
     </header>
     <aside class="sidebar">
       <nav class="module-nav">
-        <button :class="{ active: activePanel === 'market' }" @click="activePanel = 'market'">市场终端</button>
+        <button :class="{ active: activePanel === 'market' }" @click="openMarket">市场终端</button>
         <button :class="{ active: activePanel === 'analysis' }" @click="openAnalysis">技术分析</button>
         <button :class="{ active: activePanel === 'trades' }" @click="activePanel = 'trades'">交易日志</button>
         <button :class="{ active: activePanel === 'review' }" @click="activePanel = 'review'">交易复盘</button>
+        <button :class="{ active: activePanel === 'profile' }" @click="loadTradingProfile">交易画像</button>
         <button :class="{ active: activePanel === 'strategy' }" @click="loadStrategies">策略规则</button>
+        <button v-if="isAdmin" :class="{ active: activePanel === 'users' }" @click="loadUsers">用户管理</button>
       </nav>
       <div class="nav-title watchlist-title"><span>自选股票</span><button title="添加自选" @click="openWatchlistDialog">＋</button></div>
       <button v-for="stock in stocks" :key="stock.id" :class="['stock-row', { active: selected?.id === stock.id }]" @click="loadStock(stock)">
@@ -557,16 +805,28 @@ onMounted(async () => {
     <main class="dashboard" v-loading="loading">
       <section class="headline">
         <div><p class="eyebrow">MARKET OVERVIEW</p><h1>{{ selected?.name || '—' }} <small>{{ selected?.symbol }}</small></h1></div>
-        <div v-if="quote" class="price"><strong>{{ quote.data.price }}</strong><span>+{{ quote.data.changePercent }}%</span></div>
+        <div v-if="quote" class="price"><strong>{{ quote.data.price }}</strong><span>{{ formatChangePercent(quote.data.changePercent) }}</span></div>
       </section>
       <template v-if="activePanel === 'market'">
       <section class="metric-grid">
-        <article><label>市场权限</label><strong class="warning">观察</strong><small>Phase 1 尚未启用规则引擎</small></article>
+        <article><label>市场权限</label><strong class="warning">观察</strong><small>详细许可以当前策略分析结果为准</small></article>
         <article><label>数据质量</label><strong>{{ quote ? Math.round(quote.quality.overall * 100) : 0 }}%</strong><small>{{ quote?.quality.decisionAllowed ? '数据可用于分析' : '数据不足' }}</small></article>
         <article><label>当前数据源</label><strong class="source">{{ quote?.evidence.source || '—' }}</strong><small>{{ quote?.evidence.fallbackUsed ? '已自动降级' : '主数据源正常' }}</small></article>
       </section>
-      <section class="chart-card"><div class="card-title"><b>价格走势</b><span>日线 · 60</span></div><div ref="chartEl" class="chart"></div></section>
-      <section class="notice"><b>风险提示</b><span>当前展示 fixture 模拟行情，仅用于系统验收，不构成任何投资建议。</span></section>
+      <section class="history-card quality-card" v-loading="dataQualityLoading">
+        <div class="review-section-title"><h3>行情数据质量</h3><span v-if="dataQuality">综合 {{ Math.round((dataQuality.overall || 0) * 100) }}% · {{ dataQuality.decisionAllowed ? '允许形成分析结论' : '仅供观察' }}</span></div>
+        <p v-if="dataQuality?.unavailable" class="empty">质量报告暂不可用，报价与图表仍按各自结果展示。</p>
+        <div v-else class="quality-capabilities">
+          <article v-for="item in dataQuality?.capabilities || []" :key="item.capability" :class="{ unavailable: item.status !== 'AVAILABLE' }">
+            <b>{{ capabilityLabel(item.capability) }}</b>
+            <span>{{ item.status === 'AVAILABLE' ? item.source : '不可用' }}</span>
+            <small v-if="item.status === 'AVAILABLE'">质量 {{ Math.round(item.quality.overall * 100) }}% · {{ item.fallbackUsed ? '已降级' : '首选源' }} · {{ item.stale ? '数据陈旧' : '时效正常' }}</small>
+            <small v-else>上游未返回可用数据</small>
+          </article>
+        </div>
+      </section>
+      <section class="chart-card" v-loading="chartLoading"><div class="card-title"><b>价格走势</b><el-radio-group :model-value="chartPeriod" size="small" @change="changeChartPeriod"><el-radio-button value="5m">5分钟</el-radio-button><el-radio-button value="15m">15分钟</el-radio-button><el-radio-button value="2h">2小时</el-radio-button><el-radio-button value="1d">日线</el-radio-button></el-radio-group></div><div ref="chartEl" class="chart"></div></section>
+      <section class="notice"><b>风险提示</b><span>{{ quote?.evidence.source === 'fixture-fallback' ? '当前为 fixture 模拟行情，不可用于真实分析。' : `当前行情来自 ${quote?.evidence.source || '未知'}${quote?.evidence.fallbackUsed ? '（已降级）' : ''}，仅供分析，不构成投资建议。` }}</span></section>
       </template>
 
       <template v-else-if="activePanel === 'analysis'">
@@ -575,6 +835,7 @@ onMounted(async () => {
           <div class="analysis-strategy-select"><el-select v-model="analysisStrategyId" clearable placeholder="演示策略"><el-option v-for="item in strategies.filter(row => row.latestVersion > 0)" :key="item.id" :label="`${item.name}（v${item.latestVersion}）`" :value="item.id"/></el-select><el-button type="primary" :loading="loading" @click="runAnalysis">分析 {{ selected?.name }}</el-button></div>
         </section>
         <section v-if="analysis" class="analysis-result">
+          <div class="analysis-result-actions"><span>分析记录 #{{ analysis.analysisId || '新生成' }}<small v-if="analysis.replayedFromId"> · 重放自 #{{ analysis.replayedFromId }}</small><small v-if="analysis.taskId"> · 任务 {{ analysis.taskId }}</small></span><el-button size="small" :disabled="!analysis.replayAvailable" @click="replayAnalysis">按原快照重放</el-button></div>
           <article class="score-orb"><small>综合评分</small><strong>{{ analysis.score }}</strong><span>{{ analysis.rating }} · 置信度 {{ Math.round(analysis.confidence * 100) }}%</span></article>
           <div class="dimension-list"><div v-for="item in analysis.dimensions" :key="item.id"><span>{{ item.id }}</span><el-progress :percentage="item.score" /></div></div>
           <div class="timeframes"><article v-for="item in analysis.multiTimeframe" :key="item.timeframe"><b>{{ item.timeframe }}</b><span :class="item.trend.toLowerCase()">{{ item.trend }}</span><small>{{ (item.strength * 100).toFixed(2) }}%</small></article></div>
@@ -582,7 +843,7 @@ onMounted(async () => {
           <details><summary>查看指标解释轨迹（{{ analysis.explanation.length }}项）</summary><pre>{{ JSON.stringify(analysis.explanation, null, 2) }}</pre></details>
           <details><summary>查看规则执行轨迹（{{ analysis.ruleExecutionTrace?.length || 0 }}项）</summary><pre>{{ JSON.stringify(analysis.ruleExecutionTrace, null, 2) }}</pre></details>
         </section>
-        <section class="history-card"><h3>最近分析</h3><p v-if="!analysisHistory.length" class="empty">暂无记录</p><div v-for="item in analysisHistory" :key="item.id" class="history-row"><span>{{ item.name }} <small>{{ item.symbol }}</small></span><b>{{ item.decimalScore ?? '—' }} / {{ item.rating ?? '—' }}</b><time>{{ item.createdAt }}</time></div></section>
+        <section class="history-card"><h3>{{ selected?.name || '当前标的' }} · 最近分析</h3><p v-if="!analysisHistory.length" class="empty">当前标的暂无分析记录</p><div v-for="item in analysisHistory" :key="item.id" class="history-row clickable" @click="loadAnalysisDetail(item.id)"><span>{{ item.name }} <small>{{ item.symbol }}</small></span><b>{{ item.decimalScore ?? '—' }} / {{ item.rating ?? '—' }}</b><time>{{ item.createdAt }}</time></div></section>
         <section class="notice"><b>说明</b><span>评分描述配置下的市场事实，不构成买卖建议或收益预测。</span></section>
       </template>
 
@@ -613,6 +874,16 @@ onMounted(async () => {
             <el-button v-if="importResult.status === 'NEEDS_CONFIRMATION'" type="warning" @click="confirmImport">确认字段并保存</el-button>
           </div>
         </section>
+        <section class="history-card">
+          <h3>截图识别记录</h3>
+          <p v-if="!importHistory.length" class="empty">暂无截图识别记录</p>
+          <details v-for="batch in importHistory" :key="batch.importId" @toggle="toggleImportDetail($event, batch.importId)">
+            <summary>导入 #{{ batch.importId }} · {{ batch.tradeCount }} 笔 · {{ batch.status === 'NEEDS_CONFIRMATION' ? '待确认' : batch.status === 'AUTO_SAVED' ? '自动保存' : '已确认' }} · 置信度 {{ Math.round(Number(batch.confidence) * 100) }}% · {{ batch.createdAt }} · 任务 {{ batch.taskId || '旧版未记录' }}</summary>
+            <p v-if="!importDetails[batch.importId]" class="empty">正在加载识别详情…</p>
+            <div v-else class="record-table-head"><span>操作</span><span>标的</span><span>价格 × 数量</span><span>成交时间</span></div>
+            <div v-for="(trade, index) in importDetails[batch.importId]?.trades || []" :key="`${batch.importId}-${index}`" class="record-table-row"><span>{{ trade.side === 'BUY' ? '买入' : '卖出' }}</span><b>{{ trade.name }}（{{ trade.symbol }}）</b><span>{{ trade.price }} × {{ trade.quantity }}</span><time>{{ trade.tradedAt }}</time></div>
+          </details>
+        </section>
         <section class="upload-card">
           <div><h3>上传持仓快照</h3><p>建议上传交易日收盘后的最新快照，并选择截图实际生成时间。</p><el-date-picker v-model="holdingCapturedAt" type="datetime" value-format="YYYY-MM-DDTHH:mm:ss" placeholder="选择快照生成时间"/></div>
           <el-upload v-model:file-list="holdingFiles" drag :limit="1" :auto-upload="false" accept="image/png,image/jpeg">
@@ -630,7 +901,7 @@ onMounted(async () => {
           <h3>持仓快照历史</h3>
           <p v-if="!holdingSnapshots.length" class="empty">暂无持仓快照</p>
           <details v-for="snapshot in holdingSnapshots" :key="snapshot.id">
-            <summary>{{ snapshot.capturedAt }} · 总资产 {{ snapshot.totalAssets ?? '待补充' }}{{ snapshot.totalAssetsEstimated ? '（估算）' : '' }} · {{ snapshot.positions.length }} 项持仓</summary>
+            <summary>{{ snapshot.capturedAt }} · 总资产 {{ snapshot.totalAssets ?? '待补充' }}{{ snapshot.totalAssetsEstimated ? '（估算）' : '' }} · {{ snapshot.positions.length }} 项持仓 · 任务 {{ snapshot.taskId || '旧版未记录' }}</summary>
             <el-table :data="snapshot.positions" size="small">
               <el-table-column prop="symbol" label="代码" width="90"/>
               <el-table-column prop="name" label="名称" min-width="110"/>
@@ -649,8 +920,8 @@ onMounted(async () => {
           </details>
         </section>
         <section class="trade-grid">
-          <article class="form-card"><h3>新建交易计划 · {{ stockLabel(planStockId) }}</h3><el-select v-model="planStockId" filterable remote reserve-keyword :remote-method="searchPlanStocks" placeholder="按代码或名称搜索全部股票"><el-option v-for="stock in planStockOptions" :key="stock.id" :label="`${stock.name}（${stock.symbol}）`" :value="stock.id"/></el-select><el-select v-model="planForm.tradeType"><el-option label="波段" value="SWING"/><el-option label="趋势" value="TREND"/><el-option label="低吸" value="PULLBACK"/></el-select><el-input v-model="planForm.thesis" type="textarea" :rows="3" placeholder="交易逻辑"/><el-input v-model="planForm.targetPrice" placeholder="目标价格（可选）"/><el-input v-model="planForm.stopPrice" placeholder="止损价格"/><el-input-number v-model="planForm.plannedPositionPct" :min="0.01" :max="100"/><el-button type="primary" @click="createPlan">保存计划</el-button></article>
-          <article class="form-card"><h3>手工成交记录 · {{ stockLabel(recordStockId) }}</h3><el-select v-model="recordStockId" filterable remote reserve-keyword :remote-method="searchRecordStocks" placeholder="按代码或名称搜索全部股票"><el-option v-for="stock in recordStockOptions" :key="stock.id" :label="`${stock.name}（${stock.symbol}）`" :value="stock.id"/></el-select><el-radio-group v-model="recordForm.side"><el-radio-button value="BUY">买入</el-radio-button><el-radio-button value="SELL">卖出</el-radio-button></el-radio-group><el-input v-model="recordForm.price" placeholder="成交价格"/><el-input v-model="recordForm.quantity" placeholder="成交数量"/><el-input-number v-model="recordForm.fee" :min="0"/><el-input v-model="recordForm.note" placeholder="备注（可选）"/><el-button type="primary" @click="createRecord">保存成交</el-button></article>
+          <article class="form-card"><h3>新建交易计划 · {{ stockLabel(planStockId) }}</h3><el-select v-model="planStockId" filterable remote reserve-keyword :remote-method="searchPlanStocks" placeholder="按代码或名称搜索全部股票"><el-option v-for="stock in planStockOptions" :key="stock.id" :label="`${stock.name}（${stock.symbol}）`" :value="stock.id"/></el-select><el-select v-model="planForm.tradeType"><el-option label="波段" value="SWING"/><el-option label="趋势" value="TREND"/><el-option label="低吸" value="PULLBACK"/></el-select><el-input v-model="planForm.thesis" type="textarea" :rows="3" placeholder="交易逻辑"/><el-input v-model="planForm.targetPrice" placeholder="目标价格（可选）"/><el-input v-model="planForm.stopPrice" placeholder="止损价格"/><el-input-number v-model="planForm.plannedPositionPct" :min="0.01" :max="100"/><el-button type="primary" :loading="planCreating" @click="createPlan">保存计划</el-button></article>
+          <article class="form-card"><h3>手工成交记录 · {{ stockLabel(recordStockId) }}</h3><el-select v-model="recordStockId" filterable remote reserve-keyword :remote-method="searchRecordStocks" placeholder="按代码或名称搜索全部股票"><el-option v-for="stock in recordStockOptions" :key="stock.id" :label="`${stock.name}（${stock.symbol}）`" :value="stock.id"/></el-select><el-radio-group v-model="recordForm.side"><el-radio-button value="BUY">买入</el-radio-button><el-radio-button value="SELL">卖出</el-radio-button></el-radio-group><el-input v-model="recordForm.price" placeholder="成交价格"/><el-input v-model="recordForm.quantity" placeholder="成交数量"/><el-input-number v-model="recordForm.fee" :min="0"/><el-input v-model="recordForm.note" placeholder="备注（可选）"/><el-button type="primary" :loading="recordCreating" @click="createRecord">保存成交</el-button></article>
         </section>
         <section class="history-card"><h3>交易计划</h3><p v-if="!plans.length" class="empty">暂无计划</p><div v-for="group in groupedBySymbol(plans, ['createdAt'])" :key="group.symbol" class="symbol-group"><h4>{{ group.name }} <small>{{ group.symbol }} · {{ group.items.length }} 个计划</small></h4><div v-for="item in group.items" :key="item.id" class="history-row"><span>{{ item.tradeType }}<small>{{ item.thesis }}</small></span><b>止损 {{ item.stopPrice }}</b><time>仓位 {{ item.plannedPositionPct }}%</time></div></div></section>
         <section class="history-card"><h3>成交记录</h3><p v-if="!records.length" class="empty">暂无成交</p><div v-for="group in groupedBySymbol(records, ['tradedAt'])" :key="group.symbol" class="symbol-group"><h4>{{ group.name }} <small>{{ group.symbol }} · {{ group.items.length }} 笔成交</small></h4><div class="record-table-head"><span>操作</span><span>价格</span><span>数量</span><span>交易时间</span></div><div v-for="item in group.items" :key="item.id" class="record-table-row"><span>{{ item.side === 'BUY' ? '买入' : '卖出' }}</span><b>{{ item.price }}</b><span>{{ item.quantity }} 股</span><time>{{ item.tradedAt }}</time></div></div></section>
@@ -680,12 +951,30 @@ onMounted(async () => {
           <section v-if="dailyReview.result.operationScore" class="history-card"><h3>评分构成</h3><div class="score-breakdown"><span>盈亏结果 {{ dailyReview.result.operationScore.profitability }}/30</span><span>T 执行 {{ dailyReview.result.operationScore.tExecution }}/30</span><span>买卖点 {{ dailyReview.result.operationScore.timing }}/25</span><span>计划纪律 {{ dailyReview.result.operationScore.discipline }}/15</span></div><p>{{ dailyReview.result.operationScore.explanation }}</p></section>
           <section class="history-card"><h3>发现与归因</h3><template v-for="item in dailyReview.result.findings" :key="item.category + item.message"><details v-if="item.details?.length" class="finding-item"><summary class="history-row"><span>{{ item.category }}<small>{{ item.factRefs.join(' · ') }}</small></span><b>{{ item.message }}</b><time>{{ item.level }}<small>查看 {{ item.details.length }} 条明细</small></time></summary><div class="finding-details"><div v-for="(detail, index) in item.details" :key="`${detail.symbol}-${detail.tradedAt || detail.buyTime}-${index}`"><b>{{ detail.name }} <small>{{ detail.symbol }}</small></b><span>{{ findingDetailText(detail) }}</span></div></div></details><div v-else class="history-row"><span>{{ item.category }}<small>{{ item.factRefs.join(' · ') }}</small></span><b>{{ item.message }}</b><time>{{ item.level }}<small>旧版结果，请重新生成复盘</small></time></div></template></section>
           <section class="history-card"><h3>下一步改进</h3><p v-for="action in dailyReview.result.actions" :key="action">• {{ action }}</p></section>
-          <section class="notice"><b>可追溯信息</b><span>模型 {{ dailyReview.result.model }} · 提示版本 {{ dailyReview.result.promptVersion }}。{{ dailyReview.result.disclaimer }}</span></section>
+          <section class="notice"><b>可追溯信息</b><span>模型 {{ dailyReview.result.model }} · 提示版本 {{ dailyReview.result.promptVersion }} · 任务 {{ dailyReview.result.taskId || '旧版未记录' }}。{{ dailyReview.result.disclaimer }}</span></section>
         </template>
         <section class="history-card"><h3>历史复盘</h3><p v-if="!reviewHistory.length" class="empty">暂无复盘</p><div v-for="item in reviewHistory" :key="item.id" class="history-row" @click="loadDailyReview(item.reviewDate)"><span>{{ item.reviewDate }} 至 {{ item.reviewEndDate }}<small>{{ item.model }}</small></span><b>{{ item.promptVersion }}</b><time>{{ item.updatedAt }}</time></div></section>
       </template>
 
-      <template v-else>
+      <template v-else-if="activePanel === 'profile'">
+        <section class="analysis-actions">
+          <div><h2>近 90 日交易画像</h2><p>基于当前账号已记录成交生成，展示交易活跃度、计划纪律与主要交易标的</p></div>
+          <el-button :loading="profileLoading" @click="loadTradingProfile">刷新画像</el-button>
+        </section>
+        <template v-if="tradingProfile">
+          <section class="notice"><b>统计区间</b><span>{{ tradingProfile.windowStart }} 至 {{ tradingProfile.calculatedAt }}</span></section>
+          <section class="metric-grid">
+            <article><label>成交与活跃日</label><strong>{{ tradingProfile.overview.tradeCount }} 笔</strong><small>{{ tradingProfile.overview.activeDays }} 个活跃交易日 · {{ activityText(tradingProfile.activityLevel) }}</small></article>
+            <article><label>平均单笔金额</label><strong>{{ tradingProfile.overview.averageTradeAmount }}</strong><small>买入 {{ tradingProfile.overview.buyCount }} 笔 · 卖出 {{ tradingProfile.overview.sellCount }} 笔</small></article>
+            <article><label>计划内成交率</label><strong>{{ (Number(tradingProfile.discipline.plannedTradeRate) * 100).toFixed(1) }}%</strong><small>{{ disciplineText(tradingProfile.discipline.level) }}</small></article>
+          </section>
+          <section class="trade-stats"><article><small>买入成交金额</small><strong>{{ tradingProfile.overview.buyAmount }}</strong></article><article><small>卖出成交金额</small><strong>{{ tradingProfile.overview.sellAmount }}</strong></article><article><small>交易手续费</small><strong>{{ tradingProfile.overview.totalFee }}</strong></article><article><small>计划外成交</small><strong>{{ tradingProfile.discipline.unplannedTradeCount }} 笔</strong></article></section>
+          <section class="history-card"><h3>主要交易标的（按成交额）</h3><p v-if="!tradingProfile.topSymbols.length" class="empty">近 90 日暂无成交记录</p><div v-for="item in tradingProfile.topSymbols" :key="item.symbol" class="history-row"><span>{{ item.name }}<small>{{ item.symbol }}</small></span><b>{{ item.tradeCount }} 笔成交</b><time>成交额 {{ item.turnover }}</time></div></section>
+          <section class="notice"><b>说明</b><span>{{ tradingProfile.disclaimer }}</span></section>
+        </template>
+      </template>
+
+      <template v-else-if="activePanel === 'strategy'">
         <section class="analysis-actions"><div><h2>策略与规则配置</h2><p>草稿可编辑，发布版本不可变；规则仅允许白名单结构化 DSL</p></div><el-button @click="newStrategy">新建策略</el-button></section>
         <section class="strategy-workspace">
           <aside class="history-card strategy-list"><h3>我的策略</h3><p v-if="!strategies.length" class="empty">暂无策略</p><button v-for="item in strategies" :key="item.id" :class="{ active: selectedStrategy?.id === item.id }" @click="selectStrategy(item)"><b>{{ item.name }}</b><small>{{ item.strategyKey }} · v{{ item.latestVersion }} · {{ item.status }}</small></button></aside>
@@ -712,11 +1001,35 @@ onMounted(async () => {
         </section>
         <section class="notice"><b>安全边界</b><span>禁止执行 Python、JavaScript、SQL 或动态表达式；已发布配置以内容哈希固定，后续修改将创建新版本。</span></section>
       </template>
+
+      <template v-else>
+        <section class="analysis-actions"><div><h2>用户管理</h2><p>新增账号、调整角色、控制状态及重置密码</p></div></section>
+        <section class="history-card user-create-card">
+          <h3>新增用户</h3>
+          <div class="user-create-form">
+            <el-input v-model="createUserForm.username" maxlength="64" placeholder="用户名（字母、数字、点、横线或下划线）"/>
+            <el-input v-model="createUserForm.password" type="password" show-password maxlength="72" placeholder="初始密码（至少 8 位）"/>
+            <el-checkbox v-model="createUserForm.admin">授予管理员权限</el-checkbox>
+            <el-button type="primary" :loading="userCreating" @click="createUser">创建用户</el-button>
+          </div>
+        </section>
+        <section class="history-card">
+          <h3>用户列表</h3>
+          <el-table :data="managedUsers" class="user-table">
+            <el-table-column prop="username" label="用户名" min-width="150"><template #default="scope"><b>{{ scope.row.username }}</b><small v-if="scope.row.currentUser"> 当前账号</small></template></el-table-column>
+            <el-table-column prop="status" label="状态" width="110"><template #default="scope"><el-tag :type="scope.row.status === 'ACTIVE' ? 'success' : 'info'">{{ scope.row.status === 'ACTIVE' ? '启用' : '停用' }}</el-tag></template></el-table-column>
+            <el-table-column label="管理员" width="120"><template #default="scope"><el-switch :model-value="scope.row.roles.includes('ADMIN')" :disabled="scope.row.currentUser" @change="updateUserAdmin(scope.row, $event)"/></template></el-table-column>
+            <el-table-column prop="createdAt" label="创建时间" min-width="180"/>
+            <el-table-column label="操作" width="220"><template #default="scope"><el-button size="small" @click="resetUserPassword(scope.row)">重置密码</el-button><el-button size="small" :type="scope.row.status === 'ACTIVE' ? 'danger' : 'success'" :disabled="scope.row.currentUser" @click="updateUserStatus(scope.row)">{{ scope.row.status === 'ACTIVE' ? '停用' : '启用' }}</el-button></template></el-table-column>
+          </el-table>
+        </section>
+        <section class="notice"><b>权限说明</b><span>普通用户可使用交易、复盘、策略和自选功能；管理员额外拥有用户管理和全量证券同步权限。</span></section>
+      </template>
     </main>
     <el-dialog v-model="watchlistDialogVisible" title="添加自选股票" width="520px">
       <div class="stock-sync-bar">
         <span>主数据：{{ stockSyncStatus?.status === 'SUCCESS' ? `${stockSyncStatus.fetchedCount} 只` : '尚未同步' }}</span>
-        <el-button size="small" :loading="stockSyncing" @click="syncStockMaster">同步全量 A 股</el-button>
+        <el-button v-if="isAdmin" size="small" :loading="stockSyncing" @click="syncStockMaster">同步全量 A 股</el-button>
       </div>
       <el-select v-model="watchlistSearchId" filterable remote reserve-keyword :remote-method="searchWatchlistStocks" placeholder="输入证券代码或名称" style="width:100%">
         <el-option v-for="stock in watchlistOptions" :key="stock.id" :label="`${stock.name}（${stock.symbol}）`" :value="stock.id"/>
