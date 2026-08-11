@@ -365,6 +365,7 @@ class HoldingScreenshotParser:
         items = []
         confidences = []
         total_assets = None
+        closed_rows = 0
         for page in pages:
             if total_assets is None:
                 total_assets = TradeScreenshotParser._value_after_label(page, "总资产")[0]
@@ -375,13 +376,25 @@ class HoldingScreenshotParser:
             code_lines = [line for line in page if line.y > header_y and re.fullmatch(r"\d{6}", line.text.strip())]
             for code_line in sorted(code_lines, key=lambda line: line.y):
                 row = self._row(page, headers, code_line)
-                if row:
-                    items.append(row[0])
-                    confidences.extend(row[1])
-        complete = bool(items) and all(all(item.get(field) is not None for field in self.REQUIRED) for item in items)
+                if not row:
+                    continue
+                quantity = row[0].get("quantity")
+                market_value = row[0].get("marketValue")
+                # 只有数量和市值都明确为 0 才是已清仓行；字段漏识别时仍保留并触发确认。
+                if quantity is not None and market_value is not None \
+                        and Decimal(quantity) == 0 and Decimal(market_value) == 0:
+                    closed_rows += 1
+                    continue
+                items.append(row[0])
+                confidences.extend(row[1])
+        complete = bool(items) and all(
+            all(item.get(field) is not None for field in self.REQUIRED)
+            and Decimal(item["quantity"]) > 0 for item in items)
         confidence = round(min(confidences), 4) if confidences else 0.0
         warnings = (["未识别到账户总资产，仓位比例将使用持仓市值和仓位占比估算"]
                     if total_assets is None else [])
+        if closed_rows:
+            warnings.append(f"已忽略 {closed_rows} 条数量和市值均为 0 的已清仓行")
         if complete and confidence < 0.80:
             warnings.append("部分持仓字段识别置信度较低，请在持仓历史中核对")
         return {
@@ -411,7 +424,14 @@ class HoldingScreenshotParser:
         confidence = []
         numeric_fields = set(self.COLUMNS) - {"symbol", "name"}
         for index, (key, _) in enumerate(ordered_headers):
-            candidates = [line for line in row_lines if boundaries[index] <= line.x < boundaries[index + 1]]
+            if key in numeric_fields:
+                # 数值在券商表格中通常右对齐。用表头左边缘划分列，避免相邻列的单个 0
+                # 因离表头文字更近而覆盖真实成本价或持仓数量。
+                left = centers[index] - 12
+                right = centers[index + 1] - 12 if index + 1 < len(centers) else float("inf")
+                candidates = [line for line in row_lines if left <= line.x < right]
+            else:
+                candidates = [line for line in row_lines if boundaries[index] <= line.x < boundaries[index + 1]]
             if not candidates:
                 item[key] = None
                 continue

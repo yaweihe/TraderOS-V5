@@ -183,6 +183,44 @@ class HoldingScreenshotParserTest(unittest.TestCase):
         self.assertTrue(result["autoSaveEligible"])
         self.assertIn("识别置信度较低", result["warnings"][1])
 
+    def test_right_aligned_columns_do_not_replace_cost_and_closed_rows_are_ignored(self):
+        page = [
+            line("证券代码", x=47, y=174), line("证券名称", x=137, y=174),
+            line("持仓数量", x=232, y=174), line("可用数量", x=305, y=174),
+            line("冻结数量", x=377, y=174), line("参考成本价", x=450, y=174),
+            line("当前价", x=538, y=174), line("最新市值", x=981, y=174),
+            line("002407", x=46, y=231), line("多氟多", x=108, y=231),
+            line("100", x=265, y=231), line("0", x=353, y=231), line("0", x=424, y=231),
+            line("37.401", x=478, y=231), line("37.280", x=543, y=231),
+            line("3728.000", x=990, y=231),
+            line("300759", x=47, y=287), line("康龙化成", x=108, y=287),
+            line("0", x=280, y=287), line("0", x=352, y=287), line("0", x=424, y=287),
+            line("0.000", x=485, y=287), line("47.590", x=543, y=287),
+            line("0.000", x=1010, y=287),
+        ]
+
+        result = HoldingScreenshotParser().parse([page])
+
+        self.assertTrue(result["autoSaveEligible"])
+        self.assertEqual(1, len(result["fields"]["positions"]))
+        self.assertEqual("37.401", result["fields"]["positions"][0]["costPrice"])
+        self.assertTrue(any("已忽略 1 条" in warning for warning in result["warnings"]))
+
+    def test_missing_quantity_with_positive_market_value_still_requires_confirmation(self):
+        page = [
+            line("证券代码", x=47, y=174), line("证券名称", x=137, y=174),
+            line("持仓数量", x=232, y=174), line("参考成本价", x=450, y=174),
+            line("当前价", x=538, y=174), line("最新市值", x=981, y=174),
+            line("002407", x=46, y=231), line("多氟多", x=108, y=231),
+            line("37.401", x=478, y=231), line("37.280", x=543, y=231),
+            line("3728.000", x=990, y=231),
+        ]
+
+        result = HoldingScreenshotParser().parse([page])
+
+        self.assertFalse(result["autoSaveEligible"])
+        self.assertEqual(1, len(result["fields"]["positions"]))
+
 
 if __name__ == "__main__":
     unittest.main()
