@@ -17,12 +17,12 @@ T = TypeVar("T", Quote, list[KLine])
 CN_TZ = timezone(timedelta(hours=8))
 
 
-def _freshness(observed_at: datetime, now: datetime, is_quote: bool) -> float:
-    """Treat the latest completed A-share session as fresh while the market is closed."""
+def _freshness(observed_at: datetime, now: datetime, capability: str) -> float:
+    """Evaluate freshness by capability and the current A-share session boundary."""
     observed_cn = observed_at.astimezone(CN_TZ)
     now_cn = now.astimezone(CN_TZ)
     if observed_cn.date() == now_cn.date():
-        if not is_quote:
+        if capability != "quote":
             return 1.0
         age_seconds = max(0, (now - observed_at.astimezone(timezone.utc)).total_seconds())
         return 1.0 if age_seconds <= 300 else max(0.0, 1 - age_seconds / 86400)
@@ -31,8 +31,10 @@ def _freshness(observed_at: datetime, now: datetime, is_quote: bool) -> float:
     while cursor < now_cn.date():
         has_later_weekday = has_later_weekday or cursor.weekday() < 5
         cursor += timedelta(days=1)
-    before_open = now_cn.weekday() < 5 and now_cn.time() < clock_time(9, 30)
-    if not has_later_weekday and (now_cn.weekday() >= 5 or before_open):
+    market_closed = now_cn.weekday() >= 5 or now_cn.time() < clock_time(9, 30)
+    daily_bar_in_session = (capability == "klines:1d" and now_cn.weekday() < 5
+                            and now_cn.time() < clock_time(15, 5))
+    if not has_later_weekday and (market_closed or daily_bar_in_session):
         return 1.0
     age_seconds = max(0, (now - observed_at.astimezone(timezone.utc)).total_seconds())
     return max(0.0, 1 - age_seconds / 86400)
@@ -145,7 +147,7 @@ class MarketDataService:
                 state.open_until = 0.0
                 now = datetime.now(timezone.utc)
                 observed_at = data.observedAt if isinstance(data, Quote) else data[-1].timestamp
-                freshness = _freshness(observed_at, now, isinstance(data, Quote))
+                freshness = _freshness(observed_at, now, capability)
                 completeness = 1.0 if data else 0.0
                 consistency = 1.0 if not failures else 0.9
                 overall = round(completeness * 0.5 + freshness * 0.3 + consistency * 0.2, 4)

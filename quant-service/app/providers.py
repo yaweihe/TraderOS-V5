@@ -158,12 +158,18 @@ class EastmoneyProvider(PublicHttpProvider):
     async def quote(self, symbol: str) -> Quote:
         _validate_symbol(symbol)
         response = await self._get("https://push2.eastmoney.com/api/qt/stock/get", params={
-            "secid": _eastmoney_secid(symbol), "fields": "f43,f47,f48,f57,f58,f60,f86",
+            "secid": _eastmoney_secid(symbol), "fields": "f43,f47,f48,f57,f58,f59,f60,f86",
         }, headers={"Referer": "https://quote.eastmoney.com/"})
         try:
             row = response.json()["data"]
-            price = Decimal(str(row["f43"])) / 100
-            previous = Decimal(str(row["f60"])) / 100
+            # f59 is the instrument-specific decimal precision. Stocks usually use 2,
+            # while ETFs commonly use 3; a fixed divisor would inflate ETF prices 10x.
+            precision = int(row["f59"])
+            if precision < 0 or precision > 6:
+                raise ValueError("invalid price precision")
+            divisor = Decimal(10) ** precision
+            price = Decimal(str(row["f43"])) / divisor
+            previous = Decimal(str(row["f60"])) / divisor
             observed = _parse_timestamp(row["f86"])
             if price <= 0 or previous <= 0:
                 raise ValueError("invalid price")

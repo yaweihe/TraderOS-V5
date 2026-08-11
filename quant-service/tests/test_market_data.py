@@ -1,11 +1,28 @@
 import unittest
+from datetime import datetime, timedelta, timezone
 
 from app.models import Period
 from app.providers import FixtureProvider, ProviderUnavailable
-from app.service import MarketDataService
+from app.service import MarketDataService, _freshness
+
+
+CN_TZ = timezone(timedelta(hours=8))
 
 
 class MarketDataServiceTest(unittest.IsolatedAsyncioTestCase):
+    def test_previous_completed_daily_bar_is_fresh_during_market_session(self):
+        observed = datetime(2026, 8, 10, 15, 0, tzinfo=CN_TZ)
+        market_session = datetime(2026, 8, 11, 14, 0, tzinfo=CN_TZ)
+
+        self.assertEqual(1.0, _freshness(observed, market_session, "klines:1d"))
+        self.assertLess(_freshness(observed, market_session, "quote"), 0.5)
+
+    def test_previous_daily_bar_becomes_stale_after_close_grace_period(self):
+        observed = datetime(2026, 8, 10, 15, 0, tzinfo=CN_TZ)
+        after_close = datetime(2026, 8, 11, 15, 6, tzinfo=CN_TZ)
+
+        self.assertLess(_freshness(observed, after_close, "klines:1d"), 0.5)
+
     async def test_primary_provider(self):
         service = MarketDataService([FixtureProvider("primary"), FixtureProvider("secondary")])
         result = await service.quote("000001")

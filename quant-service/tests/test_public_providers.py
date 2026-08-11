@@ -20,12 +20,23 @@ class PublicProviderTest(unittest.IsolatedAsyncioTestCase):
 
         async def handler(_: httpx.Request) -> httpx.Response:
             return json_response({"data": {"f43": 1119, "f60": 1111, "f47": 1234,
-                                            "f48": 1380846, "f86": observed}})
+                                            "f48": 1380846, "f59": 2, "f86": observed}})
 
         quote = await EastmoneyProvider(transport=httpx.MockTransport(handler)).quote("000001")
         self.assertEqual("11.19", str(quote.price))
         self.assertEqual(123400, quote.volume)
         self.assertEqual(datetime.fromtimestamp(observed, timezone.utc).year, quote.observedAt.year)
+
+    async def test_eastmoney_quote_uses_etf_price_precision(self):
+        observed = int(datetime.now(timezone.utc).timestamp())
+
+        async def handler(_: httpx.Request) -> httpx.Response:
+            return json_response({"data": {"f43": 1098, "f60": 1090, "f47": 1234,
+                                            "f48": 1354932, "f59": 3, "f86": observed}})
+
+        quote = await EastmoneyProvider(transport=httpx.MockTransport(handler)).quote("588060")
+        self.assertEqual("1.098", str(quote.price))
+        self.assertAlmostEqual(0.7339449541, float(quote.changePercent))
 
     async def test_tonghuashun_day_bar_is_parsed(self):
         async def handler(_: httpx.Request) -> httpx.Response:

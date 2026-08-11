@@ -32,6 +32,11 @@ docs/           架构与接口设计
 
 实时行情依赖外部数据源，默认不作为启动成功条件。需要同时检查实时行情时运行 `TRADEROS_SMOKE_CHECK_MARKET_DATA=true ./scripts/smoke_test.sh`。
 
+真实行情的报价、5/15 分钟、2 小时和日线契约可通过
+`./scripts/validate_live_market_data.sh` 重复验收。默认覆盖沪深股票、北交所股票和 ETF，
+并检查价格、OHLCV、时间顺序、来源及质量标记；通过
+`TRADEROS_MARKET_VALIDATION_SYMBOLS` 可替换空格分隔的测试标的。
+
 本地 MySQL、Redis 和 MinIO 的备份恢复命令及覆盖操作注意事项见 [本地备份恢复运行手册](docs/02-本地备份恢复运行手册.md)。恢复脚本必须显式传入 `--confirm`，并会在修改数据前验证备份校验和。
 
 发布前安全检查、残余风险和无破坏故障演练步骤见 [安全加固与故障演练](docs/03-安全加固与故障演练.md)。
